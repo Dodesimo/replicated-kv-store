@@ -124,6 +124,52 @@ every leader so that messages from an old one are rejected. That is what Raft ad
 leader is fixed by configuration. DDIA calls this a "dictatorial" kind of consensus: safe,
 but a human has to step in.
 
+### Replication lag and what readers see (chapter 5)
+
+Followers apply entries slightly late, so the system is **eventually consistent** when read
+through them. The guarantees in between:
+
+| Guarantee | Here? | Why |
+| --- | --- | --- |
+| Read your own writes | On the leader: yes. On a follower: not by default | Writes return their `index` and reads return `applied`. If `applied >= index`, the read includes your write |
+| Monotonic reads (never go back in time) | If you stay on one replica | A second replica may be further behind |
+| Consistent prefix (no answer before its question) | Yes, on every replica | There is one log, applied in order |
+
+To see lag, set a delay on a follower in the web page, write a key, and read it from that
+follower. Lag is also a plain number: the leader's log index minus the follower's, in `/status`.
+
+### Linearizability (chapter 9)
+
+A linearizable store behaves as if there were one copy of the data: once a write finishes,
+every later read sees it.
+
+- **Leader reads are linearizable.** The leader applies an entry before it answers the
+  client, and there is only ever one leader.
+- **Follower reads are not.** They can be stale.
+
+Restarts need care. A recovered log says what was *appended*, not what was *committed*. If a
+restarted leader served data straight away, it could miss a write it had already
+acknowledged. So a node answers `503` to reads until its whole recovered log is confirmed
+committed (`Node::ready`).
+
+### When the network breaks: CAP (chapters 8 and 9)
+
+If the leader can't reach a majority, it can't commit. It picks consistency over
+availability: new writes wait. After 5 seconds the client gets `202 pending`, not an error,
+because the leader doesn't *know* that the write failed. It is in the log and commits when a
+follower comes back. A disconnected follower still answers reads, but they may be stale.
+
+A client that loses its connection is in the same position: the write may or may not have
+happened. Blindly retrying could apply it twice. Adding a `check` on the old value makes a
+retry safe.
+
+### Total order broadcast and state machine replication (chapters 9 and 11)
+
+If every replica starts empty and applies the same **deterministic** operations in the same
+order, they all end up with the same data. Getting the same messages to every node in the
+same order is total order broadcast, and the replication log is exactly that. `Store::apply`
+uses no clocks, no randomness, nothing but the entry and the current data.
+
 ## Try it in the web page
 
 | Do this | You see |
