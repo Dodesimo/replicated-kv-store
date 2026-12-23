@@ -18,6 +18,10 @@ $(B)/%.o: src/%.cpp | $(B)
 	$(CXX) $(FLAGS) $(CXXFLAGS) -c $< -o $@
 $(B)/tests.o: tests/tests.cpp | $(B)
 	$(CXX) $(FLAGS) $(CXXFLAGS) -Isrc -c $< -o $@
+# The page is compiled into the binary as a raw string.
+$(B)/ui.inc: ui/index.html | $(B)
+	{ printf 'R"HTMLPAGE('; cat $<; printf ')HTMLPAGE"\n'; } > $@
+$(B)/node.o: $(B)/ui.inc
 $(B):
 	mkdir -p $@
 

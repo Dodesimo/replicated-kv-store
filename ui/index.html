@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replicated key-value store</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f4f6f7; --panel: #fff; --ink: #17232b; --dim: #5b6b76; --line: #d3dbe0;
+  --read: #1d5fbf; --ok: #0d7a5f; --ok-ink: #fff; --wait: #a65f00; --bad: #b3261e; --field: #fff;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #10171c; --panel: #182229; --ink: #e4ebef; --dim: #96a7b2; --line: #2f3d47;
+    --read: #7db0ff; --ok: #4cc3a0; --ok-ink: #08231b; --wait: #eeaa4d; --bad: #ff8d84; --field: #10171c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+header { padding: 18px 24px 0; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 15px; margin: 0; }
+#health { color: var(--dim); }
+#health.bad { color: var(--bad); }
+main { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 16px; padding: 16px 24px 32px; align-items: start; }
+@media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+.col { display: grid; gap: 16px; min-width: 0; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+.bar h2 { margin-right: auto; }
+input, select, button { font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; min-width: 0; }
+input { font-family: var(--mono); font-size: 13px; width: 100%; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--dim); }
+button:disabled { opacity: .45; cursor: default; }
+button.main { background: var(--ink); color: var(--panel); border-color: var(--ink); font-weight: 600; }
+button.link { border: 0; background: none; padding: 4px 0; color: var(--read); }
+:focus-visible { outline: 2px solid var(--read); outline-offset: 2px; }
+.op { border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 10px; display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+.op input { grid-column: 1 / -1; }
+.op .drop { border: 0; background: none; color: var(--dim); }
+.actions { display: flex; justify-content: space-between; align-items: center; }
+.result { margin: 10px 0 0; min-height: 1.45em; overflow-wrap: anywhere; }
+.result.ok { color: var(--ok); } .result.wait { color: var(--wait); } .result.bad { color: var(--bad); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 600; }
+td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
+</style>
+</head>
+<body>
+<header><h1>Replicated key-value store</h1><span id="health" role="status">Connecting…</span></header>
+<main>
+  <div class="col">
+    <section>
+      <div class="bar"><h2>Write</h2></div>
+      <form id="write">
+        <div id="ops"></div>
+        <div class="actions">
+          <button type="button" class="link" id="add">Add operation</button>
+          <button class="main" id="commit">Commit</button>
+        </div>
+      </form>
+      <p class="result" id="writeResult" role="status"></p>
+    </section>
+  </div>
+  <div class="col">
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+
+let leader = location.origin;  // base URL of the leader; corrected if a follower served this page
+let nodes = [];                // [{id, role, url, status, down}]
+
+async function getJson(url, options = {}) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(8000), ...options });
+  return { code: r.status, body: await r.json() };
+}
+
+// ---- polling --------------------------------------------------------------
+
+async function pollNode(n) {
+  try {
+    n.status = (await getJson(n.url + "/status")).body; n.down = false;
+  } catch { n.down = true; }
+}
+
+async function poll() {
+  try {
+    let s = (await getJson(leader + "/status")).body;
+    if (s.role === "follower") { leader = "http://" + s.leader; s = (await getJson(leader + "/status")).body; }
+    const old = new Map(nodes.map(n => [n.id, n]));
+    const list = [{ id: s.id, role: "leader", url: leader },
+      ...s.followers.map(f => ({ id: f.id, role: "follower", url: f.addr && "http://" + f.addr }))];
+    nodes = list.map(n => ({ ...old.get(n.id), ...n }));
+    await Promise.all(nodes.map(n => n.url ? pollNode(n) : (n.down = true)));
+  } catch {
+    if (nodes[0]) nodes[0].down = true;
+    await Promise.all(nodes.slice(1).filter(n => n.url).map(pollNode));
+  }
+  render();
+}
+let polling = null, again = false;
+function refresh() {
+  if (polling) { again = true; return polling; }
+  return polling = poll().finally(() => { polling = null; if (again) { again = false; refresh(); } });
+}
+
+// ---- rendering ------------------------------------------------------------
+
+function render() {
+  const up = nodes.filter(n => !n.down && !n.status?.partitioned).length;
+  const quorum = Math.floor(nodes.length / 2) + 1;
+  const bad = !nodes.length || nodes[0].down || up < quorum;
+  $("health").className = bad ? "bad" : "";
+  $("health").textContent = !nodes.length || nodes[0].down ? "Leader unreachable. Nothing can be written."
+    : up < quorum ? `${up} of ${nodes.length} replicas connected. Writes wait for ${quorum}.`
+    : `${up} of ${nodes.length} replicas connected, ${quorum} needed to commit`;
+}
+
+// ---- forms ----------------------------------------------------------------
+
+// Each row in the form is one operation; they all commit together.
+function addOp() {
+  const kind = el("select", { ariaLabel: "Operation" },
+    ...[["put", "Put"], ["delete", "Delete"], ["check", "Check value equals"], ["absent", "Check key is absent"]]
+      .map(([value, textContent]) => el("option", { value, textContent })));
+  const key = el("input", { placeholder: "key", ariaLabel: "Key", required: true, autocomplete: "off" });
+  const value = el("input", { placeholder: "value", ariaLabel: "Value", autocomplete: "off" });
+  const drop = el("button", { type: "button", className: "drop", textContent: "Remove", onclick: () => { row.remove(); sync(); } });
+  const row = el("div", { className: "op" }, kind, drop, key, value);
+  kind.onchange = () => value.hidden = kind.value === "delete" || kind.value === "absent";
+  row.read = () => ({ op: kind.value === "absent" ? "check" : kind.value, key: key.value,
+    ...(kind.value === "delete" ? {} : { value: kind.value === "absent" ? null : value.value }) });
+  $("ops").append(row);
+  sync();
+  return key;
+}
+function sync() {
+  const rows = [...$("ops").children];
+  rows.forEach(r => r.querySelector(".drop").hidden = rows.length === 1);
+  $("commit").textContent = rows.length === 1 ? "Commit" : `Commit ${rows.length} together`;
+}
+function say(id, cls, text) { $(id).className = "result " + cls; $(id).textContent = text; }
+
+$("add").onclick = () => addOp().focus();
+$("write").onsubmit = async ev => {
+  ev.preventDefault();
+  const ops = [...$("ops").children].map(r => r.read());
+  $("commit").disabled = true;
+  say("writeResult", "", "Waiting for a quorum…");
+  const ticker = setInterval(refresh, 250);
+  try {
+    const { body } = await getJson(leader + "/txn", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops }) });
+    if (body.status === "committed") {
+      say("writeResult", "ok", `Committed as #${body.index}`);
+      $("ops").replaceChildren();
+      addOp().focus();
+    } else if (body.status === "aborted") say("writeResult", "bad", `#${body.index} aborted: a check failed, so nothing was written.`);
+    else if (body.status === "pending") say("writeResult", "wait", `#${body.index} is in the leader's log but has no quorum. It commits when enough followers reconnect, so do not send it again.`);
+    else say("writeResult", "bad", body.error);
+  } catch { say("writeResult", "bad", "No answer from the leader. The write may or may not have been logged."); }
+  clearInterval(ticker);
+  $("commit").disabled = false;
+  refresh();
+};
+
+addOp();
+(async function loop() { await refresh(); setTimeout(loop, 600); })();
+</script>
+</body>
+</html>

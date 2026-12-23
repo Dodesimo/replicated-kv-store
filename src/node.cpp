@@ -97,6 +97,10 @@ std::string header(const Headers& h, const std::string& name) {
   return it == h.end() ? "" : it->second;
 }
 
+const char kUi[] =
+#include "ui.inc"
+    ;
+
 }  // namespace
 
 Node::Node(Config cfg) : cfg_(std::move(cfg)) {
@@ -419,6 +423,7 @@ Response Node::handle(const Request& req) {
 
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;
+  if (m == "GET" && path == "/") return {200, kUi, "text/html; charset=utf-8", {{"Cache-Control", "no-store"}}};
   if (m == "GET" && path == "/status") return statusJson();
   if (m == "GET" && path == "/trace") return {200, trace_.json(req.number("since", 0)), "application/json", {}};
   if (m == "GET" && path == "/log") return logJson(req.number("from", 1), req.number("limit", 100));
