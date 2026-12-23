@@ -89,15 +89,16 @@ TxnResult Node::submit(std::vector<Op> ops) {
   return {log_[p->index - 1].aborted ? Outcome::Aborted : Outcome::Committed, p->index};
 }
 
-// The only thread that appends to the leader's log.
+// The only thread that appends to the leader's log. Transactions that arrive
+// while one fsync runs share the next one.
 void Node::writerLoop() {
   std::unique_lock lk(mu_);
   while (true) {
     cv_.wait(lk, [&] { return stopping_ || !queue_.empty(); });
     if (stopping_) return;
     std::deque<std::shared_ptr<Pending>> batch;
-    batch.push_back(queue_.front());
-    queue_.pop_front();
+    // Grab everything that's waiting, so one fsync pays for all of it.
+    batch.swap(queue_);
     uint64_t first = log_.size() + 1;
     uint32_t prev = log_.empty() ? 0 : log_.back().entry.crc;
     // Disk is slow. Let readers and followers carry on meanwhile.
