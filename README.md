@@ -15,6 +15,36 @@ real code. Most of this README walks through those ideas and where each one live
 
 Data lives in `data/`; delete it to start empty. `PORT` and `DATA` override the defaults.
 
+## The life of one write
+
+```mermaid
+sequenceDiagram
+  participant C as client
+  participant L as leader
+  participant F1 as follower-1
+  participant F2 as follower-2
+  F1->>L: read log from 5, have 4
+  F2->>L: read log from 5, have 4
+  Note over L: nothing new, so both requests wait
+  C->>L: put city=Kolkata
+  Note over L: append 5 to disk
+  L-->>F1: entry 5
+  L-->>F2: entry 5
+  Note over F1: append 5 to disk
+  F1->>L: read log from 6, have 5
+  Note over L: 2 of 3 have entry 5: commit and apply
+  L-->>C: committed 5
+  L-->>F1: nothing new, commit is 5
+  Note over F1: apply 5
+  Note over F2: still writing, catches up on its own
+```
+
+Two different things happen to an entry, and most of the design follows from keeping them apart:
+
+- **Appended:** it is in a replica's log, on its disk. It may not be visible to anyone yet.
+- **Committed:** a majority has appended it. Only now is it applied to the data and
+  readable, and only now does the client hear "yes".
+
 ## Try it in the web page
 
 | Do this | You see |
