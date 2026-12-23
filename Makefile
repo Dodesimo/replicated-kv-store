@@ -4,7 +4,7 @@ CXXFLAGS ?= -O2 -g
 SAN ?=
 comma := ,
 B := build$(if $(SAN),/$(subst $(comma),-,$(SAN)))
-FLAGS := -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -pthread -MMD -MP -I$(B) $(if $(SAN),-fsanitize=$(SAN) -fno-sanitize-recover=all)
+FLAGS := -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -pthread -MMD -MP -I$(B) -isystem third_party $(if $(SAN),-fsanitize=$(SAN) -fno-sanitize-recover=all)
 LIB := $(B)/log.o $(B)/json.o $(B)/http.o $(B)/node.o
 
 .PHONY: all test sanitize run clean
