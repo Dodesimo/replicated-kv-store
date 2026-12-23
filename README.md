@@ -170,6 +170,24 @@ order, they all end up with the same data. Getting the same messages to every no
 same order is total order broadcast, and the replication log is exactly that. `Store::apply`
 uses no clocks, no randomness, nothing but the entry and the current data.
 
+### Atomic commit and ACID (chapters 7 and 9)
+
+- **Atomicity:** a transaction with ten operations is *one* log record with one checksum. It
+  is either in the log or it isn't, so a crash can't leave half of it.
+- **Consistency:** up to the application. `check` operations help enforce its rules.
+- **Isolation:** serializable, by the simplest method in chapter 7: run transactions one at
+  a time. A client sends the whole transaction at once, like a stored procedure, so nothing
+  waits on a client mid-transaction.
+- **Durability:** synced to disk on a majority of replicas before the client hears "committed".
+
+`check` is **compare-and-set**. Two clients that both read `n = 5` and both write `6` would
+lose an update. If each sends `check n = 5, put n = 6`, the second one aborts and can retry.
+Checks run when the entry is *applied*, so every replica makes the same decision.
+
+This is not **two-phase commit**. 2PC is for transactions across nodes holding *different*
+data, where any one can vote no. Here every replica holds the same data, nobody votes, and a
+majority is enough. That is why one dead node can't block a commit.
+
 ## Try it in the web page
 
 | Do this | You see |
