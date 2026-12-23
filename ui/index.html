@@ -57,6 +57,7 @@ td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
 .cell.committed { background: var(--ok); border: 1px solid var(--ok); color: var(--ok-ink); }
 .cell.aborted { border: 1px solid var(--bad); color: var(--bad); text-decoration: line-through; }
 .cell.sel { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--ink); }
+.faults { white-space: nowrap; text-align: right; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--dim); margin-top: 10px; font-size: 13px; }
 .legend i { display: inline-block; width: 13px; height: 13px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; border: 1px dashed var(--dim); }
 .legend .c { background: var(--ok); border: 1px solid var(--ok); } .legend .d { border: 1px solid var(--wait); } .legend .a { border: 1px solid var(--bad); }
@@ -234,11 +235,25 @@ function renderTape() {
     }
     if (!lastIndex) cells.append(el("span", { className: "empty", textContent: "empty" }));
     const problem = n.down ? "unreachable" : s.partitioned ? "disconnected" : s.error;
+    const faults = el("td", { className: "faults" });
+    if (n.role === "follower" && !n.down) {
+      const delay = el("select", { ariaLabel: `Network delay for ${n.id}`, onchange: () => admin(n, "delay?ms=" + delay.value) },
+        ...[0, 300, 1000, 3000].map(ms => el("option", { value: ms, textContent: ms ? `${ms} ms delay` : "no delay" })));
+      delay.value = s.delay_ms; delay.dataset.id = n.id + "delay";
+      const cut = el("button", { textContent: s.partitioned ? "Reconnect" : "Disconnect", onclick: () => admin(n, "partition?on=" + (s.partitioned ? 0 : 1)) });
+      cut.dataset.id = n.id + "cut";
+      faults.append(delay, " ", cut);
+    }
     return el("tr", {}, el("th", { className: "node", scope: "row" }, n.id,
       el("small", { className: problem ? "bad" : "", textContent: problem || (n.role === "leader" ? "accepts writes" : `applied to #${s.commit}`) })),
-      el("td", {}, cells));
+      el("td", {}, cells), faults);
   }));
   if (active) document.querySelector(`[data-id="${CSS.escape(active)}"]`)?.focus();
+}
+
+async function admin(n, what) {
+  try { await getJson(`${n.url}/admin/${what}`, { method: "POST" }); } catch {}
+  refresh();
 }
 
 function setFocus(f) { focus = f; render(); }
