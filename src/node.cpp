@@ -23,9 +23,9 @@ uint64_t nowMs() {
   return uint64_t(std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count());
 }
 
-Response failure(int status, const std::string& why) {
-  return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
-}
+Response reply(int status, const Json& body) { return {status, toText(body), "application/json", {}}; }
+
+Response failure(int status, const std::string& why) { return reply(status, {{"error", why}}); }
 
 std::string shorten(std::string s) {
   if (s.size() <= 40) return s;
@@ -46,11 +46,11 @@ std::string describe(const std::vector<Op>& ops) {
   return shorten(out);
 }
 
-std::string opJson(const Op& op) {
+Json opJson(const Op& op) {
   const char* name = op.type == OpType::Put ? "put" : op.type == OpType::Delete ? "delete" : "check";
-  std::string out = std::string("{\"op\":\"") + name + "\",\"key\":" + quote(op.key);
-  if (op.type != OpType::Delete) out += ",\"value\":" + (op.absent ? "null" : quote(op.value));
-  return out + "}";
+  Json j = {{"op", name}, {"key", op.key}};
+  if (op.type != OpType::Delete) j["value"] = op.absent ? Json(nullptr) : Json(op.value);
+  return j;
 }
 
 // {"ops":[{"op":"put","key":"k","value":"v"},{"op":"delete","key":"k"},
@@ -439,14 +439,12 @@ Response Node::route(const Request& req) {
     uint64_t limit = req.number("limit", 1000);
     std::lock_guard lk(mu_);
     if (!ready()) return failure(503, kRecovering);
-    std::string out = "{\"applied\":" + to_string(commit_) + ",\"total\":" + to_string(store_.data().size()) + ",\"data\":{";
-    bool comma = false;
+    Json data = Json::object();
     for (auto& [k, v] : store_.data()) {
       if (limit-- == 0) break;
-      out += (comma ? "," : "") + quote(k) + ":" + quote(v);
-      comma = true;
+      data[k] = v;
     }
-    return {200, out + "}}", "application/json", {}};
+    return reply(200, {{"applied", commit_}, {"total", store_.data().size()}, {"data", std::move(data)}});
   }
   if (path.rfind("/kv/", 0) == 0 && path.size() > 4) {
     std::string key = urlDecode(path.substr(4));
@@ -467,10 +465,7 @@ Response Node::route(const Request& req) {
 Response Node::handleTxn(std::vector<Op> ops) {
   // Followers never take writes. Point the client to the leader instead.
   if (!cfg_.isLeader()) {
-    Response r = failure(421, "writes go to the leader");
-    r.body = "{\"error\":\"writes go to the leader\",\"leader\":" +
-             quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)) + "}";
-    return r;
+    return reply(421, {{"error", "writes go to the leader"}, {"leader", cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)}});
   }
   std::string msg = trace_.newMessage();
   trace_.add({"recv", msg, "write", "client", 1, 0, 0, describe(ops)});
@@ -478,7 +473,7 @@ Response Node::handleTxn(std::vector<Op> ops) {
   const char* name = r.outcome == Outcome::Committed ? "committed" : r.outcome == Outcome::Aborted ? "aborted" : "pending";
   trace_.add({"send", msg + "r", "reply", "client", r.index, r.index, 0, name});
   int status = r.outcome == Outcome::Committed ? 200 : r.outcome == Outcome::Aborted ? 409 : 202;
-  return {status, std::string("{\"status\":\"") + name + "\",\"index\":" + to_string(r.index) + "}", "application/json", {}};
+  return reply(status, {{"status", name}, {"index", r.index}});
 }
 
 Response Node::handleRead(const std::string& key) {
@@ -493,46 +488,44 @@ Response Node::handleRead(const std::string& key) {
   trace_.add({"send", msg + "r", "value", "client", 1, 0, applied,
               !ok ? "still recovering" : v ? shorten(key + "=" + *v) : shorten(key + " not found")});
   if (!ok) return failure(503, kRecovering);
-  return {v ? 200 : 404,
-          "{\"key\":" + quote(key) + ",\"value\":" + (v ? quote(*v) : "null") + ",\"applied\":" + to_string(applied) + "}",
-          "application/json", {}};
+  return reply(v ? 200 : 404, {{"key", key}, {"value", v ? Json(*v) : Json(nullptr)}, {"applied", applied}});
 }
 
 Response Node::statusJson() const {
   std::lock_guard lk(mu_);
-  std::string out = "{\"id\":" + quote(cfg_.id) + ",\"role\":" + (cfg_.isLeader() ? "\"leader\"" : "\"follower\"") +
-                    ",\"addr\":" + quote(self_) + ",\"last\":" + to_string(log_.size()) +
-                    ",\"commit\":" + to_string(commit_) + ",\"ready\":" + (ready() ? "true" : "false") +
-                    ",\"error\":" + quote(error_);
+  Json j = {{"id", cfg_.id},      {"role", cfg_.isLeader() ? "leader" : "follower"},
+            {"addr", self_},      {"last", log_.size()},
+            {"commit", commit_},  {"ready", ready()},
+            {"error", error_}};
   if (cfg_.isLeader()) {
-    out += ",\"quorum\":" + to_string((followers_.size() + 1) / 2 + 1) + ",\"followers\":[";
-    bool comma = false;
-    for (auto& [id, f] : followers_) {
-      out += std::string(comma ? "," : "") + "{\"id\":" + quote(id) + ",\"addr\":" + quote(f.addr) +
-             ",\"match\":" + to_string(f.match) + ",\"commit\":" + to_string(f.commit) +
-             ",\"diverged\":" + (f.diverged ? "true" : "false") +
-             ",\"seen_ms_ago\":" + (f.lastSeenMs ? to_string(nowMs() - f.lastSeenMs) : "null") + "}";
-      comma = true;
-    }
-    out += "]";
+    j["quorum"] = (followers_.size() + 1) / 2 + 1;
+    j["followers"] = Json::array();
+    for (auto& [id, f] : followers_)
+      j["followers"].push_back({{"id", id},
+                                {"addr", f.addr},
+                                {"match", f.match},
+                                {"commit", f.commit},
+                                {"diverged", f.diverged},
+                                {"seen_ms_ago", f.lastSeenMs ? Json(nowMs() - f.lastSeenMs) : Json(nullptr)}});
   } else {
-    out += ",\"leader\":" + quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)) +
-           ",\"partitioned\":" + (partitioned_ ? "true" : "false") + ",\"delay_ms\":" + to_string(delayMs_);
+    j["leader"] = cfg_.leaderHost + ":" + to_string(cfg_.leaderPort);
+    j["partitioned"] = partitioned_;
+    j["delay_ms"] = delayMs_;
   }
-  return {200, out + "}", "application/json", {}};
+  return reply(200, j);
 }
 
 Response Node::logJson(uint64_t from, uint64_t limit) const {
   std::lock_guard lk(mu_);
-  std::string out = "{\"last\":" + to_string(log_.size()) + ",\"commit\":" + to_string(commit_) + ",\"entries\":[";
-  for (uint64_t i = std::max<uint64_t>(from, 1), n = 0; i <= log_.size() && n < std::min<uint64_t>(limit, 1000); i++, n++) {
+  Json entries = Json::array();
+  for (uint64_t i = std::max<uint64_t>(from, 1); i <= log_.size() && entries.size() < std::min<uint64_t>(limit, 1000); i++) {
     const Record& r = log_[i - 1];
-    out += (n ? ",{\"index\":" : "{\"index\":") + to_string(i) + ",\"status\":" +
-           (i > commit_ ? "\"pending\"" : r.aborted ? "\"aborted\"" : "\"committed\"") + ",\"ops\":[";
-    for (size_t k = 0; k < r.entry.ops.size(); k++) out += (k ? "," : "") + opJson(r.entry.ops[k]);
-    out += "]}";
+    Json ops = Json::array();
+    for (const Op& op : r.entry.ops) ops.push_back(opJson(op));
+    const char* status = i > commit_ ? "pending" : r.aborted ? "aborted" : "committed";
+    entries.push_back({{"index", i}, {"status", status}, {"ops", std::move(ops)}});
   }
-  return {200, out + "]}", "application/json", {}};
+  return reply(200, {{"last", log_.size()}, {"commit", commit_}, {"entries", std::move(entries)}});
 }
 
 }  // namespace kv
