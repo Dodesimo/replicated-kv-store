@@ -47,6 +47,19 @@ button.link { border: 0; background: none; padding: 4px 0; color: var(--read); }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: 600; }
 td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
+#tape td, #tape th { border-top: 1px solid var(--line); }
+#tape tr:first-child > * { border-top: 0; }
+.node small { display: block; font-weight: 400; color: var(--dim); white-space: nowrap; }
+.node small.bad { color: var(--bad); }
+.cells { display: flex; gap: 3px; }
+.cell { width: 32px; height: 26px; padding: 0; border-radius: 3px; font: 12px/24px var(--mono); text-align: center; border: 1px dashed var(--line); background: none; color: var(--dim); flex: none; }
+.cell.disk { border: 1px solid var(--wait); color: var(--wait); }
+.cell.committed { background: var(--ok); border: 1px solid var(--ok); color: var(--ok-ink); }
+.cell.aborted { border: 1px solid var(--bad); color: var(--bad); text-decoration: line-through; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--dim); margin-top: 10px; font-size: 13px; }
+.legend i { display: inline-block; width: 13px; height: 13px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; border: 1px dashed var(--dim); }
+.legend .c { background: var(--ok); border: 1px solid var(--ok); } .legend .d { border: 1px solid var(--wait); } .legend .a { border: 1px solid var(--bad); }
+.empty { color: var(--dim); margin: 0; }
 #data td { font-family: var(--mono); font-size: 13px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 #data td.stale { color: var(--wait); }
 #data td.none { color: var(--dim); }
@@ -79,6 +92,14 @@ td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
   </div>
   <div class="col">
     <section>
+      <div class="bar"><h2>Log on each replica</h2></div>
+      <div class="scroll"><table id="tape"></table></div>
+      <div class="legend">
+        <span><i class="c"></i>committed</span><span><i class="d"></i>on disk, not known committed</span>
+        <span><i class="a"></i>aborted</span><span><i></i>not received</span>
+      </div>
+    </section>
+    <section>
       <div class="bar"><h2>Data on each replica</h2></div>
       <div class="scroll"><table id="data"></table></div>
     </section>
@@ -92,9 +113,12 @@ const el = (tag, props = {}, ...kids) => {
   e.append(...kids);
   return e;
 };
+const COLS = 16;
 
 let leader = location.origin;  // base URL of the leader; corrected if a follower served this page
 let nodes = [];                // [{id, role, url, status, kv, down}]
+let entries = new Map();       // log index -> entry, from the leader
+let lastIndex = 0;
 
 async function getJson(url, options = {}) {
   const r = await fetch(url, { signal: AbortSignal.timeout(8000), ...options });
@@ -120,6 +144,10 @@ async function poll() {
     const list = [{ id: s.id, role: "leader", url: leader },
       ...s.followers.map(f => ({ id: f.id, role: "follower", url: f.addr && "http://" + f.addr }))];
     nodes = list.map(n => ({ ...old.get(n.id), ...n }));
+    const from = Math.max(1, s.last - 199);
+    const log = (await getJson(leader + "/log?limit=200&from=" + from)).body;
+    entries = new Map(log.entries.map(e => [e.index, e]));
+    lastIndex = log.last;
     await Promise.all(nodes.map(n => n.url ? pollNode(n) : (n.down = true)));
   } catch {
     if (nodes[0]) nodes[0].down = true;
@@ -144,6 +172,9 @@ function changed(name, data) {
   return true;
 }
 
+const opText = o => o.op === "delete" ? `delete ${o.key}` :
+  o.op === "check" ? `check ${o.key} ${o.value === null ? "absent" : "= " + o.value}` : `put ${o.key} = ${o.value}`;
+
 function render() {
   const up = nodes.filter(n => !n.down && !n.status?.partitioned).length;
   const quorum = Math.floor(nodes.length / 2) + 1;
@@ -158,7 +189,31 @@ function render() {
     $("readNode").replaceChildren(...nodes.map(n => el("option", { value: n.id, textContent: "from " + n.id })));
     if (keep) $("readNode").value = keep;
   }
-  renderData();
+  renderTape(); renderData();
+}
+
+function renderTape() {
+  const state = nodes.map(n => [n.id, n.down, n.url, n.status?.last, n.status?.commit, n.status?.partitioned, n.status?.delay_ms, n.status?.error]);
+  if (!changed("tape", [state, lastIndex, [...entries.values()].slice(-COLS).map(e => e.status)])) return;
+  const active = document.activeElement?.dataset?.id;
+  const start = Math.max(1, lastIndex - COLS + 1);
+  $("tape").replaceChildren(...nodes.map(n => {
+    const s = n.status || { last: 0, commit: 0 };
+    const cells = el("div", { className: "cells" });
+    for (let i = start; i <= lastIndex; i++) {
+      const cls = i > s.last ? "" : i > s.commit ? "disk" : entries.get(i)?.status === "aborted" ? "aborted" : "committed";
+      const b = el("span", { className: `cell ${cls}`, textContent: i,
+        title: `#${i}: ${(entries.get(i)?.ops || []).map(opText).join(", ")}` });
+      b.dataset.id = n.id + i;
+      cells.append(b);
+    }
+    if (!lastIndex) cells.append(el("span", { className: "empty", textContent: "empty" }));
+    const problem = n.down ? "unreachable" : s.partitioned ? "disconnected" : s.error;
+    return el("tr", {}, el("th", { className: "node", scope: "row" }, n.id,
+      el("small", { className: problem ? "bad" : "", textContent: problem || (n.role === "leader" ? "accepts writes" : `applied to #${s.commit}`) })),
+      el("td", {}, cells));
+  }));
+  if (active) document.querySelector(`[data-id="${CSS.escape(active)}"]`)?.focus();
 }
 
 function renderData() {
