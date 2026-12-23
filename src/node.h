@@ -82,6 +82,7 @@ class Node {
   Response handleTxn(std::vector<Op> ops);
   Response handleRead(const std::string& key);
   Response handleReplicate(const Request& req);
+  Response statusJson() const;
   void writerLoop();
   void followLoop();
   void followOnce(HttpClient& client);

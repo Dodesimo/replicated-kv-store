@@ -323,6 +323,7 @@ void Node::followOnce(HttpClient& client) {
 
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;
+  if (m == "GET" && path == "/status") return statusJson();
   if (m == "GET" && path == "/replicate") return handleReplicate(req);
   if (m == "POST" && path == "/txn") return handleTxn(parseTxn(req.body));
   if (m == "GET" && path == "/kv") {
@@ -373,6 +374,29 @@ Response Node::handleRead(const std::string& key) {
   return {v ? 200 : 404,
           "{\"key\":" + quote(key) + ",\"value\":" + (v ? quote(*v) : "null") + ",\"applied\":" + to_string(applied) + "}",
           "application/json", {}};
+}
+
+Response Node::statusJson() const {
+  std::lock_guard lk(mu_);
+  std::string out = "{\"id\":" + quote(cfg_.id) + ",\"role\":" + (cfg_.isLeader() ? "\"leader\"" : "\"follower\"") +
+                    ",\"addr\":" + quote(self_) + ",\"last\":" + to_string(log_.size()) +
+                    ",\"commit\":" + to_string(commit_) + ",\"ready\":" + (ready() ? "true" : "false") +
+                    ",\"error\":" + quote(error_);
+  if (cfg_.isLeader()) {
+    out += ",\"quorum\":" + to_string((followers_.size() + 1) / 2 + 1) + ",\"followers\":[";
+    bool comma = false;
+    for (auto& [id, f] : followers_) {
+      out += std::string(comma ? "," : "") + "{\"id\":" + quote(id) + ",\"addr\":" + quote(f.addr) +
+             ",\"match\":" + to_string(f.match) + ",\"commit\":" + to_string(f.commit) +
+             ",\"diverged\":" + (f.diverged ? "true" : "false") +
+             ",\"seen_ms_ago\":" + (f.lastSeenMs ? to_string(nowMs() - f.lastSeenMs) : "null") + "}";
+      comma = true;
+    }
+    out += "]";
+  } else {
+    out += ",\"leader\":" + quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort));
+  }
+  return {200, out + "}", "application/json", {}};
 }
 
 }  // namespace kv
