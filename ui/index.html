@@ -47,6 +47,9 @@ button.link { border: 0; background: none; padding: 4px 0; color: var(--read); }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: 600; }
 td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
+#data td { font-family: var(--mono); font-size: 13px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+#data td.stale { color: var(--wait); }
+#data td.none { color: var(--dim); }
 </style>
 </head>
 <body>
@@ -75,6 +78,10 @@ td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
     </section>
   </div>
   <div class="col">
+    <section>
+      <div class="bar"><h2>Data on each replica</h2></div>
+      <div class="scroll"><table id="data"></table></div>
+    </section>
   </div>
 </main>
 <script>
@@ -87,7 +94,7 @@ const el = (tag, props = {}, ...kids) => {
 };
 
 let leader = location.origin;  // base URL of the leader; corrected if a follower served this page
-let nodes = [];                // [{id, role, url, status, down}]
+let nodes = [];                // [{id, role, url, status, kv, down}]
 
 async function getJson(url, options = {}) {
   const r = await fetch(url, { signal: AbortSignal.timeout(8000), ...options });
@@ -98,7 +105,10 @@ async function getJson(url, options = {}) {
 
 async function pollNode(n) {
   try {
-    n.status = (await getJson(n.url + "/status")).body; n.down = false;
+    const [status, kv] = await Promise.all([
+      getJson(n.url + "/status"), getJson(n.url + "/kv?limit=200")]);
+    n.status = status.body; n.down = false;
+    n.kv = kv.code === 200 ? kv.body : null;  // a recovering node won't show its data yet
   } catch { n.down = true; }
 }
 
@@ -148,6 +158,22 @@ function render() {
     $("readNode").replaceChildren(...nodes.map(n => el("option", { value: n.id, textContent: "from " + n.id })));
     if (keep) $("readNode").value = keep;
   }
+  renderData();
+}
+
+function renderData() {
+  const live = nodes.filter(n => n.kv), main = nodes[0]?.kv;
+  if (!changed("data", [!!main, live.map(n => [n.id, n.kv])])) return;
+  const keys = [...new Set(live.flatMap(n => Object.keys(n.kv.data)))].sort();
+  if (!keys.length) return $("data").replaceChildren(el("tr", {}, el("td", { className: "none", textContent: "No keys yet." })));
+  const has = (n, k) => Object.hasOwn(n.kv.data, k);
+  $("data").replaceChildren(
+    el("tr", {}, el("th", { textContent: "key" }), ...live.map(n => el("th", { textContent: n.id }))),
+    ...keys.map(k => el("tr", {}, el("td", { textContent: k }), ...live.map(n => {
+      const v = has(n, k) ? n.kv.data[k] : null, ref = !main ? v : has(nodes[0], k) ? main.data[k] : null;
+      return el("td", { className: v !== ref ? "stale" : v === null ? "none" : "", textContent: v === null ? "–" : v,
+        title: v !== ref ? "differs from the leader" : "" });
+    }))));
 }
 
 // ---- forms ----------------------------------------------------------------
