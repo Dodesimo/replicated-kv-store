@@ -112,6 +112,7 @@ svg .halo { paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke
         <button id="prev" aria-label="Previous transaction">←</button>
         <select id="focus" aria-label="What to show"></select>
         <button id="next" aria-label="Next transaction">→</button>
+        <button id="mermaid">Copy as Mermaid</button>
       </div>
       <p id="title"></p>
       <div id="diagram"></div>
@@ -138,6 +139,7 @@ let entries = new Map();       // log index -> entry, from the leader
 let lastIndex = 0;
 const traces = new Map();      // node id -> {boot, seq, events}
 let focus = "latest";          // "latest" | "all" | log index
+let drawn = { events: [], lanes: [] };
 
 async function getJson(url, options = {}) {
   const r = await fetch(url, { signal: AbortSignal.timeout(8000), ...options });
@@ -388,6 +390,8 @@ function renderDiagram() {
   if (!changed("diagram", [events.map(e => [e.node, e.seq, e.time]), nodes.map(x => x.id), focus, n, width, entries.get(n)?.status])) return;
   const entry = entries.get(n);
   $("title").textContent = focus === "all" ? "" : entry ? `#${n} ${entry.status}: ${entry.ops.map(opText).join(", ")}` : "";
+  drawn = { events, lanes: ["client", ...nodes.map(x => x.id)] };
+  $("mermaid").disabled = !events.length;
   if (!events.length) {
     $("diagram").replaceChildren(el("p", { className: "empty", textContent: lastIndex
       ? "The nodes no longer hold a trace of this. Commit something new to see it travel."
@@ -396,7 +400,7 @@ function renderDiagram() {
   }
   // One column per participant, one row per step.
   const { items, rows } = layout(events);
-  const lanes = ["client", ...nodes.map(x => x.id)], gap = width / lanes.length, H = 30, top = 48;
+  const lanes = drawn.lanes, gap = width / lanes.length, H = 30, top = 48;
   const x = id => gap * (Math.max(0, lanes.indexOf(id)) + .5), y = r => top + r * H + H / 2;
   const height = top + rows * H + 14;
   const s = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Sequence diagram of log replication" });
@@ -441,6 +445,18 @@ function renderDiagram() {
   const box = $("diagram"), stick = focus === "all" && box.scrollTop + box.clientHeight > box.scrollHeight - 40;
   box.replaceChildren(s);
   if (stick) box.scrollTop = box.scrollHeight;
+}
+
+// Same picture as text, for pasting into docs.
+function toMermaid() {
+  const clean = t => t.replace(/[#;\n]/g, c => ({ "#": "#35;", ";": "#59;", "\n": " " })[c]);
+  const name = id => "p" + drawn.lanes.indexOf(id);
+  const out = ["sequenceDiagram", ...drawn.lanes.map(l => `  participant ${name(l)} as ${clean(l)}`)];
+  for (const it of layout(drawn.events).items) {
+    if (it.node) out.push(`  Note over ${name(it.node)}: ${clean(label(it.e))}`);
+    else out.push(`  ${name(it.from)}${it.lost ? "--x" : ["entries", "reply", "value"].includes(it.e.type) ? "-->>" : "->>"}${name(it.to)}: ${clean(label(it.e))}`);
+  }
+  return out.join("\n");
 }
 
 // ---- forms ----------------------------------------------------------------
@@ -504,6 +520,12 @@ $("read").onsubmit = async ev => {
 $("focus").onchange = () => setFocus(/^\d+$/.test($("focus").value) ? +$("focus").value : $("focus").value);
 $("prev").onclick = () => setFocus(current() - 1);
 $("next").onclick = () => setFocus(current() + 1);
+$("mermaid").onclick = async () => {
+  let ok = true;
+  try { await navigator.clipboard.writeText(toMermaid()); } catch { ok = false; }
+  $("mermaid").textContent = ok ? "Copied" : "Copy failed";
+  setTimeout(() => $("mermaid").textContent = "Copy as Mermaid", 1500);
+};
 addEventListener("resize", renderDiagram);
 
 addOp();
