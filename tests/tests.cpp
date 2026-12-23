@@ -14,6 +14,7 @@
 #include "json.h"
 #include "log.h"
 #include "store.h"
+#include "trace.h"
 
 using namespace kv;
 namespace fs = std::filesystem;
@@ -190,6 +191,13 @@ TEST("url encoding round-trips every byte") {
   CHECK(urlDecode(urlEncode(all)) == all);
   CHECK(throws([] { urlDecode("%4"); }));
   CHECK(throws([] { urlDecode("%zz"); }));
+}
+
+TEST("trace: a stamp never falls behind one seen from another node") {
+  Trace t;
+  uint64_t ahead = t.add({"note"}) + 60'000'000;  // the other clock runs a minute fast
+  CHECK(t.add({"recv"}, ahead) == ahead + 1);
+  CHECK(t.add({"note"}) == ahead + 2);
 }
 
 int main(int argc, char** argv) {
