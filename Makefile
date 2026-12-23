@@ -7,7 +7,7 @@ B := build$(if $(SAN),/$(subst $(comma),-,$(SAN)))
 FLAGS := -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -pthread -MMD -MP -I$(B) $(if $(SAN),-fsanitize=$(SAN) -fno-sanitize-recover=all)
 LIB := $(B)/log.o $(B)/json.o $(B)/http.o $(B)/node.o
 
-.PHONY: all test sanitize clean
+.PHONY: all test sanitize run clean
 all: $(B)/kvnode
 
 $(B)/kvnode: $(LIB) $(B)/main.o
@@ -30,6 +30,8 @@ test: $(B)/tests $(B)/kvnode
 sanitize:
 	$(MAKE) SAN=thread build/thread/tests && build/thread/tests
 	$(MAKE) SAN=address,undefined build/address-undefined/tests && build/address-undefined/tests
+run: all
+	scripts/run.sh
 clean:
 	rm -rf build
 -include $(wildcard $(B)/*.d)
