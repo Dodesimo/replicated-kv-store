@@ -138,6 +138,12 @@ TEST("wal: missing record breaks the chain") {
   CHECK(throws([&] { Wal w(dir / "w"); }));
 }
 
+TEST("wal: a second process cannot open the same log") {
+  TempDir dir;
+  Wal w(dir / "w");
+  CHECK(throws([&] { Wal again(dir / "w"); }));
+}
+
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
   for (auto& [name, fn] : tests()) {
