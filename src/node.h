@@ -83,6 +83,7 @@ class Node {
   Response handleRead(const std::string& key);
   Response handleReplicate(const Request& req);
   Response statusJson() const;
+  Response logJson(uint64_t from, uint64_t limit) const;
   void writerLoop();
   void followLoop();
   void followOnce(HttpClient& client);

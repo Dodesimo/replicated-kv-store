@@ -27,6 +27,13 @@ Response failure(int status, const std::string& why) {
   return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
 }
 
+std::string opJson(const Op& op) {
+  const char* name = op.type == OpType::Put ? "put" : op.type == OpType::Delete ? "delete" : "check";
+  std::string out = std::string("{\"op\":\"") + name + "\",\"key\":" + quote(op.key);
+  if (op.type != OpType::Delete) out += ",\"value\":" + (op.absent ? "null" : quote(op.value));
+  return out + "}";
+}
+
 // {"ops":[{"op":"put","key":"k","value":"v"},{"op":"delete","key":"k"},
 //         {"op":"check","key":"k","value":"v" or null}]}
 std::vector<Op> parseTxn(const std::string& body) {
@@ -324,6 +331,7 @@ void Node::followOnce(HttpClient& client) {
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;
   if (m == "GET" && path == "/status") return statusJson();
+  if (m == "GET" && path == "/log") return logJson(req.number("from", 1), req.number("limit", 100));
   if (m == "GET" && path == "/replicate") return handleReplicate(req);
   if (m == "POST" && path == "/txn") return handleTxn(parseTxn(req.body));
   if (m == "GET" && path == "/kv") {
@@ -397,6 +405,19 @@ Response Node::statusJson() const {
     out += ",\"leader\":" + quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort));
   }
   return {200, out + "}", "application/json", {}};
+}
+
+Response Node::logJson(uint64_t from, uint64_t limit) const {
+  std::lock_guard lk(mu_);
+  std::string out = "{\"last\":" + to_string(log_.size()) + ",\"commit\":" + to_string(commit_) + ",\"entries\":[";
+  for (uint64_t i = std::max<uint64_t>(from, 1), n = 0; i <= log_.size() && n < std::min<uint64_t>(limit, 1000); i++, n++) {
+    const Record& r = log_[i - 1];
+    out += (n ? ",{\"index\":" : "{\"index\":") + to_string(i) + ",\"status\":" +
+           (i > commit_ ? "\"pending\"" : r.aborted ? "\"aborted\"" : "\"committed\"") + ",\"ops\":[";
+    for (size_t k = 0; k < r.entry.ops.size(); k++) out += (k ? "," : "") + opJson(r.entry.ops[k]);
+    out += "]}";
+  }
+  return {200, out + "]}", "application/json", {}};
 }
 
 }  // namespace kv
