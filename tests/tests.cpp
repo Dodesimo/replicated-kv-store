@@ -175,15 +175,9 @@ TEST("store: a transaction applies fully or not at all") {
   CHECK(s.get("a") == "2" && !s.get("b"));
 }
 
-TEST("json: parses and quotes") {
-  Json j = Json::parse(R"( {"a":[1,true,null,"x\n\u00e9\ud83d\ude00"]} )");
-  CHECK(j.find("a")->items.size() == 4);
-  CHECK(j.find("a")->items[3].str == "x\n\xc3\xa9\xf0\x9f\x98\x80");
-  std::string odd = "\"\\\n\x01é";
-  CHECK(Json::parse(quote(odd)).str == odd);
-  for (const char* bad : {"", "{", "[1,]", "{\"a\"}", "\"\\ud800\"", "1 2", "\"\xff\"", "nul", "\"\n\""})
-    CHECK(throws([&] { Json::parse(bad); }));
-  CHECK(throws([&] { Json::parse(std::string(100000, '[')); }));
+TEST("json: text that is not UTF-8 is detected, and never throws on output") {
+  CHECK(validUtf8("é😀") && validUtf8("") && !validUtf8("\xff") && !validUtf8("\xc3"));
+  CHECK(toText(Json("a\xff")) == "\"a\xef\xbf\xbd\"");
 }
 
 TEST("url encoding round-trips every byte") {
@@ -387,12 +381,12 @@ TEST("trace: every receive is stamped after its send, and replication is recorde
   HttpClient http("127.0.0.1", c.port);
   CHECK(http.request("PUT", "/kv/a", "1").status == 200);
   CHECK(c.converged());
-  std::map<std::string, double> sent;
+  std::map<std::string, uint64_t> sent;
   std::vector<Json> events;
   auto collect = [&](Node& n) {
     Json all = Json::parse(n.trace().json(0));
-    for (const Json& e : all.find("events")->items) {
-      if (e.find("kind")->str == "send") sent[e.find("msg")->str] = e.find("time")->number;
+    for (const Json& e : all["events"]) {
+      if (e["kind"] == "send") sent[e["msg"]] = e["time"];
       events.push_back(e);
     }
   };
@@ -400,11 +394,11 @@ TEST("trace: every receive is stamped after its send, and replication is recorde
   for (auto& [id, f] : c.followers) collect(*f);
   std::set<std::string> receivedEntries;
   for (Json& e : events) {
-    if (e.find("kind")->str != "recv" || e.find("peer")->str == "client") continue;
-    auto it = sent.find(e.find("msg")->str);
+    if (e["kind"] != "recv" || e["peer"] == "client") continue;
+    auto it = sent.find(e["msg"]);
     if (it == sent.end()) continue;  // sent after that node's trace was collected
-    CHECK(it->second < e.find("time")->number);
-    if (e.find("type")->str == "entries" && e.find("last")->number == 1) receivedEntries.insert(e.find("msg")->str);
+    CHECK(it->second < e["time"].get<uint64_t>());
+    if (e["type"] == "entries" && e["last"] == 1) receivedEntries.insert(e["msg"]);
   }
   CHECK(receivedEntries.size() >= 2);
 }
@@ -413,15 +407,21 @@ TEST("http api: transactions, errors and routing") {
   Cluster c(1);
   HttpClient l("127.0.0.1", c.port), f("127.0.0.1", c.followers["f1"]->port());
   auto r = l.request("POST", "/txn", R"({"ops":[{"op":"put","key":"a b/c","value":"é"},{"op":"check","key":"q","value":null}]})");
-  CHECK(r.status == 200 && Json::parse(r.body).find("index")->number == 1);
+  CHECK(r.status == 200 && Json::parse(r.body)["index"] == 1);
   r = l.request("GET", "/kv/a%20b%2Fc");
-  CHECK(r.status == 200 && Json::parse(r.body).find("value")->str == "é");
+  CHECK(r.status == 200 && Json::parse(r.body)["value"] == "é");
   CHECK(l.request("GET", "/kv/none").status == 404);
   CHECK(l.request("DELETE", "/kv/a%20b%2Fc").status == 200);
   CHECK(l.request("GET", "/kv/a%20b%2Fc").status == 404);
   for (const char* bad : {"", "{}", R"({"ops":[]})", R"({"ops":[{"op":"put","key":""}]})", R"({"ops":[{"op":"put","key":"a"}]})",
-                          R"({"ops":[{"op":"nope","key":"a","value":"b"}]})", R"({"ops":[{"op":"put","key":"a","value":1}]})"})
+                          R"({"ops":[{"op":"nope","key":"a","value":"b"}]})", R"({"ops":[{"op":"put","key":"a","value":1}]})", "[]", "5", "{", R"({"ops":{}})", R"({"ops":[1]})",
+                          R"({"ops":[{"op":5,"key":"a","value":"b"}]})", R"({"ops":[{"op":"put","key":"a","value":"\ud800"}]})",
+                          R"({"ops":[1e999]})", "{\"ops\":[{\"op\":\"delete\",\"key\":\"\xff\"}]}"})
     CHECK(l.request("POST", "/txn", bad).status == 400);
+  CHECK(l.request("POST", "/txn", std::string(1000000, '[')).status == 400);
+  CHECK(l.request("PUT", "/kv/%ff", "1").status == 400);
+  CHECK(l.request("PUT", "/kv/a", "\xff").status == 400);
+  CHECK(l.request("GET", "/replicate?follower=%ff&from=1").status == 403);
   CHECK(f.request("PUT", "/kv/a", "1").status == 421);
   CHECK(l.request("GET", "/replicate?follower=stranger&from=1").status == 403);
   CHECK(l.request("GET", "/replicate?follower=f1&from=x").status == 400);

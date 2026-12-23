@@ -56,24 +56,32 @@ std::string opJson(const Op& op) {
 // {"ops":[{"op":"put","key":"k","value":"v"},{"op":"delete","key":"k"},
 //         {"op":"check","key":"k","value":"v" or null}]}
 std::vector<Op> parseTxn(const std::string& body) {
-  Json j = Json::parse(body);
-  const Json* list = j.find("ops");
-  if (!list || list->type != Json::Array || list->items.empty())
+  Json j;
+  try {
+    j = Json::parse(body);
+  } catch (const Json::parse_error& e) {
+    throw std::invalid_argument("invalid JSON at byte " + to_string(e.byte));
+  } catch (const Json::exception&) {  // for example a number too big to store
+    throw std::invalid_argument("invalid JSON");
+  }
+  // find() gives end() when j isn't an object, so odd input falls through safely.
+  auto list = j.find("ops");
+  if (list == j.end() || !list->is_array() || list->empty())
     throw std::invalid_argument("expected a non-empty ops array");
   std::vector<Op> ops;
-  for (const Json& item : list->items) {
-    const Json *name = item.find("op"), *key = item.find("key"), *value = item.find("value");
-    if (!name || !key || key->type != Json::String || key->str.empty())
+  for (const Json& item : *list) {
+    auto name = item.find("op"), key = item.find("key"), value = item.find("value");
+    if (name == item.end() || key == item.end() || !key->is_string() || key->get_ref<const std::string&>().empty())
       throw std::invalid_argument("each op needs an op name and a non-empty string key");
     Op op;
-    op.key = key->str;
-    if (name->str == "put") op.type = OpType::Put;
-    else if (name->str == "delete") op.type = OpType::Delete;
-    else if (name->str == "check") op.type = OpType::Check;
+    op.key = *key;
+    if (*name == "put") op.type = OpType::Put;
+    else if (*name == "delete") op.type = OpType::Delete;
+    else if (*name == "check") op.type = OpType::Check;
     else throw std::invalid_argument("op must be put, delete or check");
     if (op.type != OpType::Delete) {
-      if (value && value->type == Json::String) op.value = value->str;
-      else if (op.type == OpType::Check && value && value->type == Json::Null) op.absent = true;
+      if (value != item.end() && value->is_string()) op.value = *value;
+      else if (op.type == OpType::Check && value != item.end() && value->is_null()) op.absent = true;
       else throw std::invalid_argument("value must be a string (or null in a check)");
     }
     ops.push_back(std::move(op));
@@ -343,9 +351,7 @@ void Node::followOnce(HttpClient& client) {
       "GET", "/replicate?follower=" + urlEncode(cfg_.id) + "&addr=" + urlEncode(self) + "&from=" + to_string(from) +
                  "&crc=" + to_string(crc) + "&commit=" + to_string(known) + "&msg=" + msg + "&time=" + to_string(time));
   if (res.status != 200) {
-    Json j = Json::parse(res.body);
-    const Json* why = j.find("error");
-    throw std::runtime_error(why ? why->str : "leader answered " + to_string(res.status));
+    throw std::runtime_error(Json::parse(res.body).value("error", "leader answered " + to_string(res.status)));
   }
   {
     std::unique_lock lk(mu_);

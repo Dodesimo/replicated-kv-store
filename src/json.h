@@ -1,29 +1,25 @@
-// Just enough JSON for the client API.
+// nlohmann/json, plus the few things we need around it.
 #pragma once
+#include <nlohmann/json.hpp>
 #include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
 namespace kv {
 
-struct Json {
-  enum Type { Null, Bool, Number, String, Array, Object } type = Null;
-  bool boolean = false;
-  double number = 0;
-  std::string str;
-  std::vector<Json> items;
-  std::vector<std::pair<std::string, Json>> fields;
+using Json = nlohmann::json;
 
-  const Json* find(std::string_view name) const {
-    for (auto& [k, v] : fields)
-      if (k == name) return &v;
-    return nullptr;
+// By default dump() throws on text that isn't UTF-8. We'd rather send a
+// replacement character than take the node down.
+inline std::string toText(const Json& j) { return j.dump(-1, ' ', false, Json::error_handler_t::replace); }
+
+inline std::string quote(const std::string& s) { return toText(Json(s)); }
+
+inline bool validUtf8(const std::string& s) {
+  try {
+    (void)Json(s).dump();
+    return true;
+  } catch (const Json::type_error&) {
+    return false;
   }
-  static Json parse(std::string_view text);  // throws std::invalid_argument
-};
-
-std::string quote(std::string_view s);  // JSON string literal
-bool validUtf8(std::string_view s);
+}
 
 }  // namespace kv
