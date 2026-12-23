@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "log.h"
+#include "store.h"
 
 using namespace kv;
 namespace fs = std::filesystem;
@@ -154,6 +155,15 @@ TEST("wal: waits for a previous owner that is shutting down") {
   bool failed = throws([&] { Wal next(dir / "w", 5000); });
   t.join();
   CHECK(!failed);
+}
+
+// ---- state machine, JSON, HTTP helpers ----------------------------------
+
+TEST("store: puts and deletes") {
+  Store s;
+  s.apply({1, 0, 0, {put("a", "1"), put("b", "1")}});
+  s.apply({2, 0, 0, {put("a", "2"), del("b")}});
+  CHECK(s.get("a") == "2" && !s.get("b"));
 }
 
 int main(int argc, char** argv) {
