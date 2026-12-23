@@ -201,6 +201,21 @@ replaying the log.
 - **Chained checksums:** each record includes the previous one's checksum. If a follower's last
   checksum matches the leader's, their whole histories match. If not, it is refused.
 
+### Clocks (chapters 8 and 9)
+
+Clocks on different machines disagree, so sorting events by wall-clock time can show a reply
+before its request. **Lamport timestamps** fix this: every message carries the sender's
+counter, and the receiver moves its own past it. The sequence diagram uses a hybrid logical
+clock, which is a Lamport clock that also stays close to real time (`src/trace.h`). It is only
+used for drawing. The order of *writes* always comes from the log index.
+
+### Faults it handles, and faults it doesn't (chapter 8)
+
+It assumes **crash-recovery** faults: nodes stop, come back, and keep what was on disk.
+Checksums catch accidental corruption on disk or the network. If `fsync` fails, the node
+crashes on purpose, since it no longer knows what is on disk. It is not Byzantine fault
+tolerant: a node that lies would be believed.
+
 ## Try it in the web page
 
 | Do this | You see |
