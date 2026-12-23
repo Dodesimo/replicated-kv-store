@@ -42,6 +42,7 @@ button.link { border: 0; background: none; padding: 4px 0; color: var(--read); }
 .actions { display: flex; justify-content: space-between; align-items: center; }
 .result { margin: 10px 0 0; min-height: 1.45em; overflow-wrap: anywhere; }
 .result.ok { color: var(--ok); } .result.wait { color: var(--wait); } .result.bad { color: var(--bad); }
+.readrow { display: grid; grid-template-columns: 1fr; gap: 6px; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: 600; }
@@ -62,6 +63,15 @@ td, th { padding: 6px 10px 6px 0; vertical-align: middle; }
         </div>
       </form>
       <p class="result" id="writeResult" role="status"></p>
+    </section>
+    <section>
+      <div class="bar"><h2>Read</h2></div>
+      <form id="read" class="readrow">
+        <input id="readKey" placeholder="key" aria-label="Key to read" required autocomplete="off">
+        <select id="readNode" aria-label="Replica to read from"></select>
+        <button>Read</button>
+      </form>
+      <p class="result" id="readResult" role="status"></p>
     </section>
   </div>
   <div class="col">
@@ -115,6 +125,15 @@ function refresh() {
 
 // ---- rendering ------------------------------------------------------------
 
+const cache = {};
+// Rebuild a part of the page only when its data changed, so focus is kept.
+function changed(name, data) {
+  const s = JSON.stringify(data);
+  if (cache[name] === s) return false;
+  cache[name] = s;
+  return true;
+}
+
 function render() {
   const up = nodes.filter(n => !n.down && !n.status?.partitioned).length;
   const quorum = Math.floor(nodes.length / 2) + 1;
@@ -123,6 +142,12 @@ function render() {
   $("health").textContent = !nodes.length || nodes[0].down ? "Leader unreachable. Nothing can be written."
     : up < quorum ? `${up} of ${nodes.length} replicas connected. Writes wait for ${quorum}.`
     : `${up} of ${nodes.length} replicas connected, ${quorum} needed to commit`;
+
+  if (changed("nodes", nodes.map(n => n.id))) {
+    const keep = $("readNode").value;
+    $("readNode").replaceChildren(...nodes.map(n => el("option", { value: n.id, textContent: "from " + n.id })));
+    if (keep) $("readNode").value = keep;
+  }
 }
 
 // ---- forms ----------------------------------------------------------------
@@ -169,6 +194,17 @@ $("write").onsubmit = async ev => {
   } catch { say("writeResult", "bad", "No answer from the leader. The write may or may not have been logged."); }
   clearInterval(ticker);
   $("commit").disabled = false;
+  refresh();
+};
+$("read").onsubmit = async ev => {
+  ev.preventDefault();
+  const n = nodes.find(x => x.id === $("readNode").value);
+  if (!n) return;
+  try {
+    const { body } = await getJson(`${n.url}/kv/${encodeURIComponent($("readKey").value)}`);
+    if (body.error) say("readResult", "bad", body.error);
+    else say("readResult", body.value === null ? "wait" : "ok", `${body.value === null ? "Not found" : body.key + " = " + body.value} (${n.id}, applied to #${body.applied})`);
+  } catch { say("readResult", "bad", `${n.id} is unreachable.`); }
   refresh();
 };
 
