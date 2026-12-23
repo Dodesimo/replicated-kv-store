@@ -305,8 +305,13 @@ TEST("cluster: everything survives a restart of all nodes") {
   for (int i = 0; i < 10; i++) c.leader->submit({put("k" + std::to_string(i), std::to_string(i))});
   for (auto& [id, f] : c.followers) f.reset();
   c.restartLeader(8000);
+  // No follower has confirmed the log yet, so the leader must not guess.
+  HttpClient http("127.0.0.1", c.port);
+  CHECK(http.request("GET", "/kv/k3").status == 503);
+  CHECK(http.request("GET", "/kv").status == 503);
   c.startFollower("f1");
   CHECK(eventually([&] { return c.leader->get("k3") == "3"; }));
+  CHECK(http.request("GET", "/kv/k3").status == 200);
   c.startFollower("f2");
   CHECK(c.converged());
   CHECK(c.leader->submit({put("x", "y")}).index == 11);

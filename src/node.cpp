@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 
 constexpr size_t kMaxBatch = 1u << 20;
+const char kRecovering[] = "recovering: the log is not confirmed committed yet";
 
 uint64_t nowMs() {
   return uint64_t(std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count());
@@ -69,6 +70,7 @@ Node::Node(Config cfg) : cfg_(std::move(cfg)) {
     std::string frame = encodeFrame(e);
     log_.push_back({std::move(e), std::move(frame)});
   }
+  bootLast_ = log_.size();
   for (auto& id : cfg_.followers) followers_[id];
 }
 
@@ -326,6 +328,7 @@ Response Node::route(const Request& req) {
   if (m == "GET" && path == "/kv") {
     uint64_t limit = req.number("limit", 1000);
     std::lock_guard lk(mu_);
+    if (!ready()) return failure(503, kRecovering);
     std::string out = "{\"applied\":" + to_string(commit_) + ",\"total\":" + to_string(store_.data().size()) + ",\"data\":{";
     bool comma = false;
     for (auto& [k, v] : store_.data()) {
@@ -363,8 +366,10 @@ Response Node::handleRead(const std::string& key) {
   std::unique_lock lk(mu_);
   // Value and position come from the same moment, so the client can tell how fresh it is.
   uint64_t applied = commit_;
+  bool ok = ready();
   auto v = store_.get(key);
   lk.unlock();
+  if (!ok) return failure(503, kRecovering);
   return {v ? 200 : 404,
           "{\"key\":" + quote(key) + ",\"value\":" + (v ? quote(*v) : "null") + ",\"applied\":" + to_string(applied) + "}",
           "application/json", {}};

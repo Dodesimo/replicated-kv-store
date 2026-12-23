@@ -87,6 +87,7 @@ class Node {
   void followOnce(HttpClient& client);
   void advanceCommit();              // needs mu_
   void applyUpTo(uint64_t index);    // needs mu_
+  bool ready() const { return commit_ >= bootLast_; }
 
   const Config cfg_;
   std::unique_ptr<Wal> wal_;  // used only by the writer / follower thread
@@ -99,6 +100,7 @@ class Node {
   bool stopping_ = false, started_ = false;
   std::vector<Record> log_;  // every entry in it is on local disk
   uint64_t commit_ = 0;      // entries up to here are committed and applied
+  uint64_t bootLast_ = 0;    // reads are refused until the recovered log is applied
   Store store_;
   std::string error_;
   std::deque<std::shared_ptr<Pending>> queue_;
