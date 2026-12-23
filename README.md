@@ -15,6 +15,19 @@ real code. Most of this README walks through those ideas and where each one live
 
 Data lives in `data/`; delete it to start empty. `PORT` and `DATA` override the defaults.
 
+## Try it in the web page
+
+| Do this | You see |
+| --- | --- |
+| Commit a key | The normal path; often one follower finishes after the commit |
+| Set 1000 ms delay on one follower, write | Its entry arrives late, and the write commits anyway |
+| Disconnect one follower, write | A lost message, and the write commits with the other two |
+| Disconnect both, write | The entry waits on the leader, uncommitted and unreadable |
+| Reconnect | Catch-up: the follower reads everything it missed |
+| `check` a wrong value together with a `put` | The entry aborts on every replica, and nothing changes |
+
+The diagram is drawn from messages the nodes recorded; nothing in it is simulated.
+
 ## API
 
 | Request | Effect |
