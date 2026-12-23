@@ -214,6 +214,141 @@ TEST("leader: a single node commits, and recovers after a restart") {
   }
 }
 
+// ---- cluster ------------------------------------------------------------
+
+struct Cluster {
+  TempDir dir;
+  std::unique_ptr<Node> leader;
+  std::map<std::string, std::unique_ptr<Node>> followers;
+  int port = 0;
+  int commitTimeoutMs = 8000;
+
+  explicit Cluster(int nFollowers = 2, bool startFollowers = true) {
+    for (int i = 1; i <= nFollowers; i++) followers["f" + std::to_string(i)];
+    startLeader();
+    if (startFollowers)
+      for (auto& [id, n] : followers) startFollower(id);
+  }
+  void startLeader() {
+    Config c;
+    c.id = "leader";
+    c.dataDir = dir / "leader";
+    c.port = port;
+    c.pollMs = 300;
+    c.commitTimeoutMs = commitTimeoutMs;
+    for (auto& [id, n] : followers) c.followers.push_back(id);
+    leader = std::make_unique<Node>(c);
+    leader->start();
+    port = leader->port();
+  }
+  void restartLeader(int timeoutMs) {
+    leader.reset();
+    commitTimeoutMs = timeoutMs;
+    startLeader();
+  }
+  void startFollower(const std::string& id) {
+    Config c;
+    c.id = id;
+    c.dataDir = dir / id;
+    c.leaderHost = "127.0.0.1";
+    c.leaderPort = port;
+    c.pollMs = 300;
+    followers[id] = std::make_unique<Node>(c);
+    followers[id]->start();
+  }
+  bool converged() {
+    return eventually([&] {
+      for (auto& [id, f] : followers)
+        if (f && (f->commitIndex() != leader->lastIndex() || f->snapshot() != leader->snapshot())) return false;
+      return leader->commitIndex() == leader->lastIndex();
+    });
+  }
+};
+
+TEST("cluster: a write reaches every replica") {
+  Cluster c;
+  auto r = c.leader->submit({put("a", "1"), put("b", "2")});
+  CHECK(r.outcome == Outcome::Committed && r.index == 1);
+  CHECK(c.leader->get("a") == "1");
+  CHECK(c.converged());
+  CHECK(c.followers["f2"]->get("b") == "2");
+}
+
+TEST("cluster: aborted transactions abort on every replica") {
+  Cluster c;
+  c.leader->submit({put("a", "1")});
+  CHECK(c.leader->submit({put("a", "2"), put("b", "2"), check("a", "7")}).outcome == Outcome::Aborted);
+  CHECK(c.converged());
+  for (auto& [id, f] : c.followers) CHECK(f->get("a") == "1" && !f->get("b"));
+}
+
+TEST("cluster: commits with one follower down, which catches up later") {
+  Cluster c;
+  c.followers["f2"].reset();
+  for (int i = 0; i < 20; i++) CHECK(c.leader->submit({put("k" + std::to_string(i), "v")}).outcome == Outcome::Committed);
+  c.startFollower("f2");
+  CHECK(c.converged());
+  CHECK(c.followers["f2"]->snapshot().size() == 20);
+}
+
+TEST("cluster: five replicas need three on disk") {
+  Cluster c(4, false);
+  c.restartLeader(300);
+  c.startFollower("f1");
+  CHECK(c.leader->submit({put("a", "1")}).outcome == Outcome::Pending);
+  c.startFollower("f2");
+  CHECK(eventually([&] { return c.leader->commitIndex() == 1; }));
+}
+
+TEST("cluster: everything survives a restart of all nodes") {
+  Cluster c;
+  for (int i = 0; i < 10; i++) c.leader->submit({put("k" + std::to_string(i), std::to_string(i))});
+  for (auto& [id, f] : c.followers) f.reset();
+  c.restartLeader(8000);
+  c.startFollower("f1");
+  CHECK(eventually([&] { return c.leader->get("k3") == "3"; }));
+  c.startFollower("f2");
+  CHECK(c.converged());
+  CHECK(c.leader->submit({put("x", "y")}).index == 11);
+}
+
+TEST("cluster: concurrent increments with check-and-put lose nothing") {
+  Cluster c;
+  c.leader->submit({put("n", "0")});
+  std::vector<std::thread> ts;
+  std::atomic<int> aborted{0};
+  for (int t = 0; t < 4; t++)
+    ts.emplace_back([&] {
+      for (int done = 0; done < 10;) {
+        std::string v = *c.leader->get("n");
+        auto r = c.leader->submit({check("n", v), put("n", std::to_string(std::stoi(v) + 1))});
+        if (r.outcome == Outcome::Committed) done++;
+        else aborted++;
+      }
+    });
+  for (auto& t : ts) t.join();
+  CHECK(c.leader->get("n") == "40");
+  CHECK(c.converged());
+}
+
+TEST("cluster: readers on every replica never see half a transaction") {
+  Cluster c;
+  std::atomic<bool> stop{false}, torn{false};
+  std::vector<std::thread> readers;
+  auto watch = [&](Node* n) {
+    while (!stop) {
+      auto s = n->snapshot();
+      if (s.count("a") != s.count("b") || (s.count("a") && s["a"] != s["b"])) torn = true;
+    }
+  };
+  readers.emplace_back(watch, c.leader.get());
+  for (auto& [id, f] : c.followers) readers.emplace_back(watch, f.get());
+  for (int i = 0; i < 60; i++) c.leader->submit({put("a", std::to_string(i)), put("b", std::to_string(i))});
+  stop = true;
+  for (auto& t : readers) t.join();
+  CHECK(!torn);
+}
+
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
   for (auto& [name, fn] : tests()) {

@@ -26,6 +26,11 @@ Response failure(int status, const std::string& why) {
   return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
 }
 
+std::string header(const Headers& h, const std::string& name) {
+  auto it = h.find(name);
+  return it == h.end() ? "" : it->second;
+}
+
 }  // namespace
 
 Node::Node(Config cfg) : cfg_(std::move(cfg)) {
@@ -44,8 +49,13 @@ void Node::start() {
   std::lock_guard lk(mu_);
   self_ = cfg_.advertise.empty() ? cfg_.host + ":" + to_string(port_) : cfg_.advertise;
   started_ = true;
-  advanceCommit();
-  worker_ = std::thread([this] { writerLoop(); });
+  if (cfg_.isLeader()) {
+    advanceCommit();
+    worker_ = std::thread([this] { writerLoop(); });
+  } else {
+    client_ = std::make_unique<HttpClient>(cfg_.leaderHost, cfg_.leaderPort, cfg_.pollMs + 5000);
+    worker_ = std::thread([this] { followLoop(); });
+  }
 }
 
 void Node::stop() {
@@ -54,6 +64,8 @@ void Node::stop() {
     if (!started_) return;
     started_ = false;
     stopping_ = true;
+    // The follower is probably parked in a long poll, so cut that short.
+    if (client_) client_->abort();
   }
   cv_.notify_all();
   worker_.join();
@@ -76,6 +88,11 @@ std::map<std::string, std::string> Node::snapshot() const {
   std::lock_guard lk(mu_);
   return store_.data();
 }
+std::string Node::error() const {
+  std::lock_guard lk(mu_);
+  return error_;
+}
+
 // ---- commit -------------------------------------------------------------
 
 void Node::applyUpTo(uint64_t index) {
@@ -189,6 +206,82 @@ Response Node::handleReplicate(const Request& req) {
   f.lastSeenMs = nowMs();
   res.headers = {{"X-Commit", to_string(commit_)}};
   return res;
+}
+
+// ---- follower -----------------------------------------------------------
+
+void Node::followLoop() {
+  while (true) {
+    {
+      std::lock_guard lk(mu_);
+      if (stopping_) return;
+    }
+    int pause = 0;
+    try {
+      followOnce(*client_);
+    } catch (const std::exception& e) {
+      client_->close();
+      std::lock_guard lk(mu_);
+      error_ = e.what();
+      pause = 1000;
+    }
+    if (pause) {
+      std::unique_lock lk(mu_);
+      cv_.wait_for(lk, milliseconds(pause), [&] { return stopping_; });
+    }
+  }
+}
+
+void Node::followOnce(HttpClient& client) {
+  client.connect();
+  uint64_t from, known;
+  uint32_t crc;
+  std::string self;
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_) return;
+    from = log_.size() + 1;
+    known = commit_;
+    crc = log_.empty() ? 0 : log_.back().entry.crc;
+    self = self_;
+  }
+  Response res = client.request(
+      "GET", "/replicate?follower=" + urlEncode(cfg_.id) + "&addr=" + urlEncode(self) + "&from=" + to_string(from) +
+                 "&commit=" + to_string(known));
+  if (res.status != 200) {
+    Json j = Json::parse(res.body);
+    const Json* why = j.find("error");
+    throw std::runtime_error(why ? why->str : "leader answered " + to_string(res.status));
+  }
+
+  uint64_t leaderCommit = parseNumber(header(res.headers, "x-commit"));
+  // Trust nothing off the network: check every entry before it touches our log.
+  std::vector<Record> records;
+  for (size_t pos = 0; pos < res.body.size();) {
+    size_t start = pos;
+    Record r;
+    if (decodeFrame(res.body, pos, r.entry) != Decode::Ok || r.entry.index != from + records.size() ||
+        r.entry.prevCrc != crc)
+      throw std::runtime_error("leader sent a damaged log entry");
+    crc = r.entry.crc;
+    r.frame = res.body.substr(start, pos - start);
+    records.push_back(std::move(r));
+  }
+  uint64_t last = from - 1 + records.size();
+  // Disk first, memory second. Our next request will promise that we have these.
+  if (!records.empty()) {
+    try {
+      wal_->append(res.body);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[%s] fatal: %s\n", cfg_.id.c_str(), e.what());
+      std::abort();
+    }
+  }
+  std::lock_guard lk(mu_);
+  error_.clear();
+  for (Record& r : records) log_.push_back(std::move(r));
+  // The leader may have committed further than what fit in this batch.
+  applyUpTo(std::min(leaderCommit, last));
 }
 
 // ---- HTTP API -----------------------------------------------------------

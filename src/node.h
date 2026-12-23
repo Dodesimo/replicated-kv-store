@@ -54,6 +54,7 @@ class Node {
   uint64_t commitIndex() const;
   std::optional<std::string> get(const std::string& key) const;
   std::map<std::string, std::string> snapshot() const;
+  std::string error() const;
 
   // Leader only. Pending means the entry was not acknowledged by a quorum in
   // time: it stays in the log and commits once enough followers return.
@@ -79,6 +80,8 @@ class Node {
   Response route(const Request& req);
   Response handleReplicate(const Request& req);
   void writerLoop();
+  void followLoop();
+  void followOnce(HttpClient& client);
   void advanceCommit();              // needs mu_
   void applyUpTo(uint64_t index);    // needs mu_
 
@@ -94,8 +97,10 @@ class Node {
   std::vector<Record> log_;  // every entry in it is on local disk
   uint64_t commit_ = 0;      // entries up to here are committed and applied
   Store store_;
+  std::string error_;
   std::deque<std::shared_ptr<Pending>> queue_;
   std::map<std::string, Follower> followers_;
+  std::unique_ptr<HttpClient> client_;
   std::thread worker_;
 };
 
