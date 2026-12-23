@@ -2,7 +2,8 @@
 
 A distributed key-value store in C++20: one leader, any number of followers, a durable
 replication log, atomic transactions, and a web page that draws how each write travels
-between the replicas. No dependencies beyond a C++ compiler and `make`.
+between the replicas. It needs only a C++ compiler and `make`;
+the one library it uses, [nlohmann/json](https://github.com/nlohmann/json), is included.
 
 It exists to show the ideas in *Designing Data-Intensive Applications* (DDIA) working in
 real code. Most of this README walks through those ideas and where each one lives here.
@@ -262,6 +263,8 @@ In a check, `null` means "must not exist". Writes return 200 committed, 409 abor
 | `src/store.h` | The state machine: applies one transaction |
 | `src/node.*` | Leader, follower, commit rule, HTTP API |
 | `src/trace.h` | Event recording and the hybrid logical clock |
-| `src/http.*`, `src/json.*` | Minimal protocol code |
+| `src/http.*` | Minimal HTTP server and client |
+| `src/json.h` | Small helpers around nlohmann/json |
+| `third_party/` | nlohmann/json 3.12.0, MIT license |
 | `ui/index.html` | The web page, compiled into the binary |
 | `tests/` | Unit and cluster tests, and the crash test |
