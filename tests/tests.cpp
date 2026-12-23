@@ -10,6 +10,9 @@
 #include <sstream>
 #include <thread>
 
+#include "log.h"
+
+using namespace kv;
 namespace fs = std::filesystem;
 using std::chrono::milliseconds;
 
@@ -53,6 +56,10 @@ struct TempDir {
   ~TempDir() { fs::remove_all(path); }
   std::string operator/(const std::string& s) const { return (path / s).string(); }
 };
+
+// ---- log ----------------------------------------------------------------
+
+TEST("crc32 matches the standard check value") { CHECK(crc32("123456789") == 0xCBF43926u); }
 
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
