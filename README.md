@@ -6,7 +6,8 @@ between the replicas. It needs only a C++ compiler and `make`;
 the one library it uses, [nlohmann/json](https://github.com/nlohmann/json), is included.
 
 It exists to show the ideas in *Designing Data-Intensive Applications* (DDIA) working in
-real code. Most of this README walks through those ideas and where each one lives here.
+real code. Most of this README walks through those ideas and exactly how the code implements each one.
+What it leaves out is at the [end](#not-implemented).
 
 ## Run it
 
@@ -46,176 +47,334 @@ Two different things happen to an entry, and most of the design follows from kee
 - **Committed:** a majority has appended it. Only now is it applied to the data and
   readable, and only now does the client hear "yes".
 
-## The DDIA concepts, one by one
+## DDIA concepts, and how the code implements them
 
-### Single-leader replication (chapter 5)
+Each section gives the idea, then exactly how this code does it. Everything here is
+implemented; what isn't is listed under [Not implemented](#not-implemented) at the end.
+Quoted test names are in [`tests/tests.cpp`](tests/tests.cpp).
 
-Every replica must process every write, or the copies drift apart. With one leader, all
-writes go through one node, which picks their order; followers replay that order. There are
-no write conflicts to resolve, which is the hard part of multi-leader and leaderless designs.
+| Concept | DDIA chapter | Where |
+| --- | --- | --- |
+| [Single-leader replication](#single-leader-replication) | 5 | `Node::writerLoop`, `Node::handleTxn` |
+| [Semi-synchronous replication](#semi-synchronous-replication) | 5 | `Node::submit`, `Node::advanceCommit` |
+| [Logical replication log](#logical-replication-log) | 5 | `Entry`, `encodeFrame` |
+| [Log sequence numbers and pull-based followers](#log-sequence-numbers-and-pull-based-followers) | 5, 11 | `Node::followOnce`, `Node::handleReplicate` |
+| [Follower catch-up](#follower-catch-up) | 5 | `Node::followLoop`, `Node::handleReplicate` |
+| [Replication lag and read guarantees](#replication-lag-and-read-guarantees) | 5 | `Node::handleRead`, `Node::statusJson` |
+| [Linearizable leader reads](#linearizable-leader-reads) | 9 | `Node::applyUpTo`, `Node::ready` |
+| [Consistency over availability](#consistency-over-availability) | 8, 9 | `Node::submit` |
+| [State machine replication](#state-machine-replication) | 9, 11 | `Store::apply` |
+| [Atomic, serializable transactions](#atomic-serializable-transactions) | 7 | `Entry`, `Store::apply` |
+| [Compare-and-set](#compare-and-set) | 7 | `Store::apply` |
+| [Write-ahead log](#write-ahead-log) | 3 | `Wal`, `decodeFrame` |
+| [Logical clocks](#logical-clocks) | 8, 9 | `Trace::add` |
+| [Crash-recovery faults](#crash-recovery-faults) | 8 | `Node::writerLoop`, `Wal::recover` |
 
-*In the code:* `Node::writerLoop` is the only thread that appends to the leader's log. A
-follower that receives a write answers `421` with the leader's address.
+### Single-leader replication
 
-### Synchronous, asynchronous, or in between (chapter 5)
+**Idea.** Every replica must process every write, or the copies drift apart. With one
+leader, a single node picks the order of all writes and followers replay it. There are no
+write conflicts to resolve.
 
-- **Synchronous:** wait for every follower. Nothing is lost, but one dead follower blocks all writes.
-- **Asynchronous:** wait for none. Always fast, but if the leader's disk dies, writes the
-  client was told about are gone.
-- **Semi-synchronous:** wait for some. This project does that, waiting for a **majority**
-  of replicas, counting the leader.
+**In the code** ([`src/node.cpp`](src/node.cpp)):
 
-With three replicas a write waits for whichever *one* follower answers first. The other is
-effectively asynchronous. So one follower can be down or slow without stopping writes, and
-every acknowledged write is on at least two disks.
+- The role comes from the command line. A node started with `--leader HOST:PORT` is a
+  follower; one without it is the leader (`Config::isLeader`).
+- On the leader, `Node::submit` puts each transaction in `queue_`. One thread, running
+  `Node::writerLoop`, takes them out, numbers them (`first + records.size()`) and appends
+  them to the log. Being the only appender is what makes the order single.
+- On a follower, `Node::handleTxn` rejects writes with `421` and the leader's address in the
+  body. It does not forward them.
 
-*In the code:* `Node::advanceCommit` sorts how far each replica's log reaches and takes the
-middle value. That is the highest entry a majority has.
+**Tested by** "cluster: a write reaches every replica", "http api: transactions, errors and routing".
+
+### Semi-synchronous replication
+
+**Idea.** Waiting for every follower means one dead follower blocks all writes. Waiting for
+none means that losing the leader's disk loses acknowledged writes. Semi-synchronous waits
+for some; this project waits for a **majority** of replicas, counting the leader.
+
+**In the code** ([`src/node.cpp`](src/node.cpp)):
+
+- For each follower the leader keeps `Follower::match`, the highest entry known to be on
+  that follower's disk.
+- `Node::advanceCommit` runs after every leader append and every follower request. It sorts
+  how far each replica got and picks the highest entry that a majority has:
+
+  ```cpp
+  std::vector<uint64_t> have{log_.size()};
+  for (auto& [id, f] : followers_) have.push_back(f.match);
+  std::sort(have.rbegin(), have.rend());   // highest first
+  applyUpTo(have[have.size() / 2]);
+  ```
+
+- `Node::submit` blocks the client's request on a condition variable until
+  `commit_ >= p->index`.
+
+With three replicas, a write waits for whichever *one* follower answers first, and the other
+is effectively asynchronous. So one follower can be down without stopping writes, and every
+acknowledged write is on at least two disks.
 
 This looks like the `w + r > n` quorum of leaderless databases, but it covers only writes.
-Reads ask a single node, so there is no overlap that would make a follower read fresh.
+Reads ask a single node, so no overlap makes a follower read fresh.
 
-### What goes in the replication log (chapter 5)
+**Tested by** "cluster: commits with one follower down, which catches up later",
+"cluster: five replicas need three on disk".
+
+### Logical replication log
+
+**Idea.** What do you send to followers?
 
 | DDIA's option | What is sent | Trouble |
 | --- | --- | --- |
 | Statement-based | the command itself | `NOW()` or `RAND()` give each replica a different result |
 | Write-ahead log shipping | which bytes changed in which disk block | tied to one storage engine and version |
-| **Logical log (this project)** | `put key value`, `delete key` | needs its own format |
+| **Logical log (used here)** | `put key value`, `delete key` | needs its own format |
 
-An entry says what changed in terms of keys and values, not disk blocks. One shortcut: the
-same bytes are used on disk and on the network (`encodeFrame`), so a format change would
-affect both.
+**In the code** ([`src/log.h`](src/log.h), [`src/log.cpp`](src/log.cpp)):
 
-### Followers read the log; the leader doesn't push it (chapters 5 and 11)
+- An `Entry` is one transaction: an `index`, the previous entry's checksum `prevCrc`, and a
+  list of `Op`s. An `Op` is `Put`, `Delete` or `Check`, with a key and a value.
+- `encodeFrame` turns it into bytes, with integers written little endian by hand so that
+  the format is the same on any machine:
 
-Each entry has a **log sequence number**, its index. A follower asks "give me the log from
-index N", like a consumer with an offset in a log-based message broker. That one request
-does three jobs:
+  ```text
+  frame   = u32 payload length | u32 crc32(payload) | payload
+  payload = u64 index | u32 prevCrc | u32 op count | ops
+  op      = u8 type | u8 absent | u32 length, key | u32 length, value
+  ```
 
-1. It fetches new entries.
-2. It **acknowledges** old ones: asking for N means everything before N is on my disk.
-3. It carries back the commit index, so the follower knows what it may apply.
+- One shortcut: the same bytes go to disk and over the network. The leader keeps each
+  encoded frame in memory and sends it as is, and the follower writes the bytes it received
+  to its own file. A format change would therefore affect both.
 
-If there is nothing new, the leader holds the request open until there is (a long poll), so
-followers don't have to keep asking.
+**Tested by** "an entry survives encoding, including binary data".
 
-*In the code:* `Node::followOnce` on the follower, `Node::handleReplicate` on the leader.
+### Log sequence numbers and pull-based followers
 
-### Follower outage: catch-up recovery (chapter 5)
+**Idea.** Each entry has a log sequence number. A follower asks for the log from a position,
+like a consumer with an offset in a log-based message broker.
 
-A follower that was down looks at the last entry in its own log and asks from the next one.
-There is no special recovery path; it is the same request as always.
+**In the code** ([`src/node.cpp`](src/node.cpp)): the sequence number is `Entry::index`, which
+starts at 1 and has no gaps. `Node::followOnce` sends one request per round, answered by
+`Node::handleReplicate`:
 
-A brand new follower works the same way, starting from entry 1. DDIA describes starting from
-a **snapshot** plus the log after it. That matters once old log entries get deleted, which
-this project never does.
+    GET /replicate?follower=ID&addr=HOST:PORT&from=N&crc=C&commit=K&msg=M&time=T
 
-### Leader outage: failover (chapters 5, 8 and 9) — not implemented
+That one request does three jobs:
 
-If the leader dies, writes stop until it restarts. This is deliberate. Promoting a follower
-looks simple, but a lot can go wrong:
+1. **It fetches entries.** The reply body is the frames from `N` on, up to about 1 MB
+   (`kMaxBatch`) but always at least one if any exist.
+2. **It acknowledges earlier ones.** Asking for `N` means everything before `N` is on this
+   follower's disk, so the leader sets `f.match = from - 1` and calls `advanceCommit`. The
+   follower may promise this because it calls `wal_->append` before adding entries to `log_`,
+   and `N` is `log_.size() + 1`.
+3. **It carries back the commit index**, in the `X-Commit` header. The follower applies up to
+   `min(leaderCommit, last)`, since the leader may have committed more than fit in the reply.
 
-- **Is it dead, or slow?** A timeout can't tell a crashed node from a paused one or a bad network.
-- **Split brain:** the old leader comes back still thinking it is in charge, and two nodes accept writes.
-- **Lost writes:** a new leader without the newest entries would drop writes that clients were told succeeded.
+If there is nothing new, the leader holds the request open for up to 10 seconds (`pollMs`)
+and answers as soon as there is a new entry or a newer commit index: a long poll.
 
-Doing it safely takes consensus: elections decided by a majority, and an **epoch number** on
-every leader so that messages from an old one are rejected. That is what Raft adds. Here the
-leader is fixed by configuration. DDIA calls this a "dictatorial" kind of consensus: safe,
-but a human has to step in.
+Before anything touches its log, the follower checks each frame's checksum, index and link
+to the previous entry.
 
-### Replication lag and what readers see (chapter 5)
+**Tested by** "trace: every receive is stamped after its send, and replication is recorded".
 
-Followers apply entries slightly late, so the system is **eventually consistent** when read
-through them. The guarantees in between:
+### Follower catch-up
 
-| Guarantee | Here? | Why |
+**Idea.** A follower that was down looks at the last entry in its own log and asks for
+everything after it.
+
+**In the code** ([`src/node.cpp`](src/node.cpp)):
+
+- There is no special recovery path. The `Node` constructor loads the log from disk, and the
+  first `followOnce` asks from `log_.size() + 1` as always. A brand new follower asks from 1.
+- `Node::followLoop` retries one second after any error, so a returning leader or network is
+  picked up without help.
+- The follower also sends the checksum of its last entry. Checksums are
+  [chained](#write-ahead-log), so if it equals the leader's checksum at that index, the
+  whole histories match. If not, or if the follower's log is longer than the leader's, the
+  leader answers `409`, marks it `diverged`, and stops counting it towards the majority.
+
+**Tested by** "cluster: commits with one follower down, which catches up later",
+"cluster: a follower with a different history is refused".
+
+### Replication lag and read guarantees
+
+**Idea.** Followers apply entries slightly late, so reading through them is only
+**eventually consistent**. DDIA names three guarantees in between.
+
+| Guarantee | Here? | How |
 | --- | --- | --- |
-| Read your own writes | On the leader: yes. On a follower: not by default | Writes return their `index` and reads return `applied`. If `applied >= index`, the read includes your write |
-| Monotonic reads (never go back in time) | If you stay on one replica | A second replica may be further behind |
-| Consistent prefix (no answer before its question) | Yes, on every replica | There is one log, applied in order |
+| Read your own writes | On the leader: yes. On a follower: the client has to check | Writes return their `index`, reads return `applied`. If `applied >= index`, the read includes your write |
+| Monotonic reads (never go back in time) | If you stay on one replica | `commit_` only grows, and after a restart reads are refused until the recovered log is applied |
+| Consistent prefix (no answer before its question) | Yes, on every replica | `applyUpTo` applies one log strictly in index order |
 
-To see lag, set a delay on a follower in the web page, write a key, and read it from that
-follower. Lag is also a plain number: the leader's log index minus the follower's, in `/status`.
+**In the code** ([`src/node.cpp`](src/node.cpp)):
 
-### Linearizability (chapter 9)
+- `Node::handleRead` takes the value and `applied` under the same lock, so they describe the
+  same moment.
+- Lag is a plain number. The leader's `/status` has its own `last` and each follower's
+  `match`; the difference is how many entries that follower is behind.
+- To see it, set a delay on a follower in the web page (`Node::setDelay`), write a key, and
+  read it from that follower.
 
-A linearizable store behaves as if there were one copy of the data: once a write finishes,
-every later read sees it.
+### Linearizable leader reads
 
-- **Leader reads are linearizable.** The leader applies an entry before it answers the
-  client, and there is only ever one leader.
-- **Follower reads are not.** They can be stale.
+**Idea.** A linearizable store behaves as if there were one copy of the data: once a write
+finishes, every later read sees it.
 
-Restarts need care. A recovered log says what was *appended*, not what was *committed*. If a
-restarted leader served data straight away, it could miss a write it had already
-acknowledged. So a node answers `503` to reads until its whole recovered log is confirmed
-committed (`Node::ready`).
+**In the code** ([`src/node.cpp`](src/node.cpp)):
 
-### When the network breaks: CAP (chapters 8 and 9)
+- **Leader reads are linearizable.** `applyUpTo` raises `commit_` and changes the data under
+  one lock, `mu_`. A client only hears "committed" after that, and reads take the same lock.
+  There is only ever one leader, so no other node can have newer data.
+- **Restarts need care.** A recovered log says what was *appended*, not what was *committed*.
+  The constructor therefore loads the log without applying it and remembers its length in
+  `bootLast_`. Until `ready()`, meaning `commit_ >= bootLast_`, reads answer `503`. Otherwise
+  a restarted leader could miss a write it had already acknowledged.
+- **Follower reads are not linearizable.** They can be stale.
 
-If the leader can't reach a majority, it can't commit. It picks consistency over
-availability: new writes wait. After 5 seconds the client gets `202 pending`, not an error,
-because the leader doesn't *know* that the write failed. It is in the log and commits when a
-follower comes back. A disconnected follower still answers reads, but they may be stale.
+**Tested by** "cluster: everything survives a restart of all nodes".
 
-A client that loses its connection is in the same position: the write may or may not have
-happened. Blindly retrying could apply it twice. Adding a `check` on the old value makes a
+### Consistency over availability
+
+**Idea.** When the network breaks, a system can stay consistent or stay available, not both (CAP).
+
+**In the code** ([`src/node.cpp`](src/node.cpp)):
+
+- A leader that can't reach a majority can't commit, so new writes wait and stay invisible.
+- After 5 seconds (`commitTimeoutMs`), `Node::submit` gives up waiting and the client gets
+  `202 pending`. It is not an error, because the write has not failed: it commits when enough
+  followers come back.
+- A disconnected follower still answers reads, but they may be stale.
+
+A client that loses its connection doesn't know whether its write happened, and blindly
+retrying could apply it twice. Adding a [`check`](#compare-and-set) on the old value makes a
 retry safe.
 
-### Total order broadcast and state machine replication (chapters 9 and 11)
+**Tested by** "cluster: without a quorum a write stays pending and invisible, then commits".
 
-If every replica starts empty and applies the same **deterministic** operations in the same
-order, they all end up with the same data. Getting the same messages to every node in the
-same order is total order broadcast, and the replication log is exactly that. `Store::apply`
-uses no clocks, no randomness, nothing but the entry and the current data.
+### State machine replication
 
-### Atomic commit and ACID (chapters 7 and 9)
+**Idea.** If every replica starts empty and applies the same **deterministic** operations in
+the same order, all end up with the same data. Getting the same messages to every node in the
+same order is total order broadcast, and the replication log is exactly that.
 
-- **Atomicity:** a transaction with ten operations is *one* log record with one checksum. It
-  is either in the log or it isn't, so a crash can't leave half of it.
-- **Consistency:** up to the application. `check` operations help enforce its rules.
-- **Isolation:** serializable, by the simplest method in chapter 7: run transactions one at
-  a time. A client sends the whole transaction at once, like a stored procedure, so nothing
-  waits on a client mid-transaction.
-- **Durability:** synced to disk on a majority of replicas before the client hears "committed".
+**In the code:**
 
-`check` is **compare-and-set**. Two clients that both read `n = 5` and both write `6` would
-lose an update. If each sends `check n = 5, put n = 6`, the second one aborts and can retry.
-Checks run when the entry is *applied*, so every replica makes the same decision.
+- `Store` ([`src/store.h`](src/store.h)) is the state machine: a `std::map` from key to value.
+  `Store::apply` uses only the entry and the current data; no clock and no randomness.
+- Leader and followers both reach it through `Node::applyUpTo`, which walks the log one entry
+  at a time.
 
-This is not **two-phase commit**. 2PC is for transactions across nodes holding *different*
-data, where any one can vote no. Here every replica holds the same data, nobody votes, and a
-majority is enough. That is why one dead node can't block a commit.
+**Tested by** "cluster: aborted transactions abort on every replica", and by the crash test,
+which compares the full contents of all three replicas.
 
-### The write-ahead log on disk (chapter 3)
+### Atomic, serializable transactions
 
-The log file is only ever appended to. The data itself lives in memory and is rebuilt by
-replaying the log.
+**Idea.** ACID, using the simplest route to serializability in chapter 7: run transactions
+one at a time.
 
-- **Half-written records:** each has a CRC checksum. A torn last record is a crash during an
-  append, so it is cut off. Damage anywhere earlier stops the node, because cutting there
-  would silently drop committed data.
-- **`fsync`:** a plain write only reaches the operating system's cache, so every append is
-  synced before it counts. Transactions that arrive during a sync share the next one (group commit).
-- **Chained checksums:** each record includes the previous one's checksum. If a follower's last
-  checksum matches the leader's, their whole histories match. If not, it is refused.
+**In the code:**
 
-### Clocks (chapters 8 and 9)
+- **Atomicity.** A transaction with ten operations is *one* `Entry` in one frame with one
+  checksum. It is either in the log or not, so a crash can't leave half of it. In memory,
+  `Store::apply` runs every check before it writes anything.
+- **Consistency.** Up to the application. `check` operations help enforce its rules.
+- **Isolation.** `applyUpTo` applies entries one by one while holding `mu_`, and reads take
+  the same lock, so nobody sees a transaction half done. A client sends the whole transaction
+  in one `POST /txn`, like a stored procedure, so nothing waits on a client midway.
+- **Durability.** The client hears "committed" only once the entry is synced to disk on a
+  majority of replicas.
 
-Clocks on different machines disagree, so sorting events by wall-clock time can show a reply
-before its request. **Lamport timestamps** fix this: every message carries the sender's
-counter, and the receiver moves its own past it. The sequence diagram uses a hybrid logical
-clock, which is a Lamport clock that also stays close to real time (`src/trace.h`). It is only
-used for drawing. The order of *writes* always comes from the log index.
+**Tested by** "store: a transaction applies fully or not at all",
+"cluster: readers on every replica never see half a transaction".
 
-### Faults it handles, and faults it doesn't (chapter 8)
+### Compare-and-set
 
-It assumes **crash-recovery** faults: nodes stop, come back, and keep what was on disk.
-Checksums catch accidental corruption on disk or the network. If `fsync` fails, the node
-crashes on purpose, since it no longer knows what is on disk. It is not Byzantine fault
-tolerant: a node that lies would be believed.
+**Idea.** Two clients that both read `n = 5` and both write `6` lose an update. If each sends
+`check n = 5, put n = 6`, the second one aborts and can retry.
+
+**In the code** ([`src/store.h`](src/store.h)):
+
+- `Store::apply` tests every `Check` against the data as it was *before* the transaction,
+  wherever the check appears in the list. If one fails, nothing is written.
+- `"value": null` sets `Op::absent`, meaning that the key must not exist.
+- Checks run when the entry is *applied*, not when it is received. They are part of the log,
+  so every replica makes the same decision. An aborted transaction keeps its place in the log,
+  and the client gets `409`.
+
+**Tested by** "cluster: concurrent increments with check-and-put lose nothing".
+
+### Write-ahead log
+
+**Idea.** Write every change to an append-only file first. The data itself lives in memory
+and is rebuilt by replaying the file.
+
+**In the code** (`Wal` in [`src/log.cpp`](src/log.cpp); the file is `log.wal` in each node's
+data folder):
+
+- **`fsync`.** A plain write only reaches the operating system's cache, so `Wal::append` syncs
+  before it returns. On macOS it uses `F_FULLFSYNC`, because `fsync` alone leaves data in the
+  drive's cache.
+- **Group commit.** `Node::writerLoop` takes everything in the queue at once
+  (`batch.swap(queue_)`) and writes it with one sync. Transactions that arrive during a sync
+  share the next one. The lock is released meanwhile, so reads carry on.
+- **Half-written records.** On startup `Wal::recover` checks every record from the front. An
+  incomplete record, or a last record with a bad checksum, is treated as a crash during an
+  append and cut off.
+- **Damaged records.** A bad checksum or a broken link before the last record stops the node,
+  because cutting there would silently drop committed data. A damaged *length* field can make a
+  record in the middle look like a half-written last one. So before cutting anything, `recover`
+  scans the rest of the file for an intact later record (`intactRecordAfter`), and if it finds
+  one, the node stops.
+- **Chained checksums.** Each record contains the previous one's checksum (`prevCrc`), and its
+  own checksum covers that. One matching checksum therefore vouches for the whole history
+  before it, which is how [diverged followers](#follower-catch-up) are found.
+- **One owner.** `flock` stops two processes from using the same file.
+
+**Tested by** the "wal: ..." tests, and "every flipped byte and every truncation of a frame is
+detected".
+
+### Logical clocks
+
+**Idea.** Clocks on different machines disagree, so sorting events by wall-clock time can show
+a reply before its request. **Lamport timestamps** fix this: messages carry the sender's
+counter, and the receiver moves its own past it.
+
+**In the code** ([`src/trace.h`](src/trace.h)):
+
+- `Trace::add` stamps events with a hybrid logical clock, a Lamport clock that also stays
+  close to real time:
+
+  ```cpp
+  clock_ = std::max({clock_ + 1, seen + 1, now});   // seen: the sender's stamp
+  ```
+
+- Replication messages carry the stamp in the `time` parameter one way and in the `X-Time`
+  header the other way.
+- It is used only to draw the sequence diagram. The order of *writes* always comes from the
+  log index.
+
+**Tested by** "trace: a stamp never falls behind one seen from another node".
+
+### Crash-recovery faults
+
+**Idea.** Decide which faults to survive. This project assumes **crash-recovery**: nodes stop,
+come back, and keep what was on disk.
+
+**In the code:**
+
+- A restarted node rebuilds itself from its log, as described above.
+- If a write or `fsync` fails, the node calls `std::abort()`, since it no longer knows what is
+  on disk. Recovering from the file is the only safe way on.
+- Checksums catch accidental corruption on disk and on the network.
+- Faults can be injected on followers: `Node::setPartitioned` drops the connection to the
+  leader, and `Node::setDelay` holds back its replies.
+
+**Tested by** [`tests/crash_test.sh`](tests/crash_test.sh), which kills nodes with `SIGKILL`
+while a client writes, then checks that every acknowledged write is on every replica.
 
 ## Try it in the web page
 
@@ -246,14 +405,7 @@ The diagram is drawn from messages the nodes recorded; nothing in it is simulate
 
 In a check, `null` means "must not exist". Writes return 200 committed, 409 aborted, or 202 pending.
 
-## Limits
-
-- No failover (see above), and the set of replicas is fixed at startup.
-- The log is never compacted, and all data is held in memory.
-- No partitioning (chapter 6): every replica holds everything, so adding followers adds read
-  capacity but not write capacity or space.
-- No authentication or encryption. Nodes listen on 127.0.0.1 unless given `--host`.
-- Requests are limited to 4 MB; keys and values are UTF-8.
+Requests are limited to 4 MB; keys and values are UTF-8.
 
 ## Code
 
@@ -268,3 +420,51 @@ In a check, `null` means "must not exist". Writes return 200 committed, 409 abor
 | `third_party/` | nlohmann/json 3.12.0, MIT license |
 | `ui/index.html` | The web page, compiled into the binary |
 | `tests/` | Unit and cluster tests, and the crash test |
+
+## Not implemented
+
+### Leader failover (chapters 5, 8 and 9)
+
+If the leader dies, writes stop until it restarts. This is deliberate. Promoting a follower
+looks simple, but a lot can go wrong:
+
+- **Is it dead, or slow?** A timeout can't tell a crashed node from a paused one or a bad network.
+- **Split brain:** the old leader comes back still thinking it is in charge, and two nodes accept writes.
+- **Lost writes:** a new leader without the newest entries would drop writes that clients were told succeeded.
+
+Doing it safely takes consensus: elections decided by a majority, and an **epoch number** on
+every leader so that messages from an old one are rejected. That is what Raft adds. Here the
+leader is fixed by configuration. DDIA calls this a "dictatorial" kind of consensus: safe,
+but a human has to step in.
+
+### Snapshots and log compaction (chapters 3 and 5)
+
+DDIA describes starting a new follower from a **snapshot** plus the log after it. Here it
+replays the log from entry 1, which works because old entries are never deleted. The price is
+that the log grows forever, and the whole log and all data are held in memory.
+
+### Stronger guarantees on follower reads (chapters 5 and 9)
+
+Followers don't wait until they have caught up with a client's last write. The client has to
+compare `applied` with `index` itself. Nothing keeps a client on one replica either, so
+switching replicas can go back in time.
+
+### Partitioning (chapter 6)
+
+Every replica holds everything, so adding followers adds read capacity but not write capacity
+or space.
+
+### Two-phase commit (chapters 7 and 9)
+
+2PC is for transactions across nodes holding *different* data, where any one can vote no.
+Without partitioning there is no need for it: every replica holds the same data, nobody votes,
+and a majority is enough. That is why one dead follower can't block a commit.
+
+### Byzantine fault tolerance (chapter 8)
+
+A node that lies would be believed. Checksums catch accidents, not attacks.
+
+### Also missing
+
+- **Membership changes:** the set of replicas is fixed at startup.
+- **Security:** no authentication or encryption. Nodes listen on 127.0.0.1 unless given `--host`.
