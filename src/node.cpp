@@ -26,6 +26,34 @@ Response failure(int status, const std::string& why) {
   return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
 }
 
+// {"ops":[{"op":"put","key":"k","value":"v"},{"op":"delete","key":"k"},
+//         {"op":"check","key":"k","value":"v" or null}]}
+std::vector<Op> parseTxn(const std::string& body) {
+  Json j = Json::parse(body);
+  const Json* list = j.find("ops");
+  if (!list || list->type != Json::Array || list->items.empty())
+    throw std::invalid_argument("expected a non-empty ops array");
+  std::vector<Op> ops;
+  for (const Json& item : list->items) {
+    const Json *name = item.find("op"), *key = item.find("key"), *value = item.find("value");
+    if (!name || !key || key->type != Json::String || key->str.empty())
+      throw std::invalid_argument("each op needs an op name and a non-empty string key");
+    Op op;
+    op.key = key->str;
+    if (name->str == "put") op.type = OpType::Put;
+    else if (name->str == "delete") op.type = OpType::Delete;
+    else if (name->str == "check") op.type = OpType::Check;
+    else throw std::invalid_argument("op must be put, delete or check");
+    if (op.type != OpType::Delete) {
+      if (value && value->type == Json::String) op.value = value->str;
+      else if (op.type == OpType::Check && value && value->type == Json::Null) op.absent = true;
+      else throw std::invalid_argument("value must be a string (or null in a check)");
+    }
+    ops.push_back(std::move(op));
+  }
+  return ops;
+}
+
 std::string header(const Headers& h, const std::string& name) {
   auto it = h.find(name);
   return it == h.end() ? "" : it->second;
@@ -294,6 +322,7 @@ void Node::followOnce(HttpClient& client) {
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;
   if (m == "GET" && path == "/replicate") return handleReplicate(req);
+  if (m == "POST" && path == "/txn") return handleTxn(parseTxn(req.body));
   if (m == "GET" && path == "/kv") {
     uint64_t limit = req.number("limit", 1000);
     std::lock_guard lk(mu_);

@@ -361,6 +361,25 @@ TEST("cluster: readers on every replica never see half a transaction") {
   CHECK(!torn);
 }
 
+TEST("http api: transactions, errors and routing") {
+  Cluster c(1);
+  HttpClient l("127.0.0.1", c.port), f("127.0.0.1", c.followers["f1"]->port());
+  auto r = l.request("POST", "/txn", R"({"ops":[{"op":"put","key":"a b/c","value":"é"},{"op":"check","key":"q","value":null}]})");
+  CHECK(r.status == 200 && Json::parse(r.body).find("index")->number == 1);
+  r = l.request("GET", "/kv/a%20b%2Fc");
+  CHECK(r.status == 200 && Json::parse(r.body).find("value")->str == "é");
+  CHECK(l.request("GET", "/kv/none").status == 404);
+  CHECK(l.request("DELETE", "/kv/a%20b%2Fc").status == 200);
+  CHECK(l.request("GET", "/kv/a%20b%2Fc").status == 404);
+  for (const char* bad : {"", "{}", R"({"ops":[]})", R"({"ops":[{"op":"put","key":""}]})", R"({"ops":[{"op":"put","key":"a"}]})",
+                          R"({"ops":[{"op":"nope","key":"a","value":"b"}]})", R"({"ops":[{"op":"put","key":"a","value":1}]})"})
+    CHECK(l.request("POST", "/txn", bad).status == 400);
+  CHECK(f.request("PUT", "/kv/a", "1").status == 421);
+  CHECK(l.request("GET", "/replicate?follower=stranger&from=1").status == 403);
+  CHECK(l.request("GET", "/replicate?follower=f1&from=x").status == 400);
+  CHECK(c.leader->lastIndex() == 2);
+}
+
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
   for (auto& [name, fn] : tests()) {
