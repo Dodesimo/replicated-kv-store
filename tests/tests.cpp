@@ -10,6 +10,7 @@
 #include <sstream>
 #include <thread>
 
+#include "json.h"
 #include "log.h"
 #include "store.h"
 
@@ -169,6 +170,17 @@ TEST("store: a transaction applies fully or not at all") {
   // Checks see the state before the transaction.
   CHECK(s.apply({4, 0, 0, {put("a", "2"), check("a", "1"), del("b"), checkAbsent("z")}}));
   CHECK(s.get("a") == "2" && !s.get("b"));
+}
+
+TEST("json: parses and quotes") {
+  Json j = Json::parse(R"( {"a":[1,true,null,"x\n\u00e9\ud83d\ude00"]} )");
+  CHECK(j.find("a")->items.size() == 4);
+  CHECK(j.find("a")->items[3].str == "x\n\xc3\xa9\xf0\x9f\x98\x80");
+  std::string odd = "\"\\\n\x01é";
+  CHECK(Json::parse(quote(odd)).str == odd);
+  for (const char* bad : {"", "{", "[1,]", "{\"a\"}", "\"\\ud800\"", "1 2", "\"\xff\"", "nul", "\"\n\""})
+    CHECK(throws([&] { Json::parse(bad); }));
+  CHECK(throws([&] { Json::parse(std::string(100000, '[')); }));
 }
 
 int main(int argc, char** argv) {
