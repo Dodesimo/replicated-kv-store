@@ -188,6 +188,19 @@ This is not **two-phase commit**. 2PC is for transactions across nodes holding *
 data, where any one can vote no. Here every replica holds the same data, nobody votes, and a
 majority is enough. That is why one dead node can't block a commit.
 
+### The write-ahead log on disk (chapter 3)
+
+The log file is only ever appended to. The data itself lives in memory and is rebuilt by
+replaying the log.
+
+- **Half-written records:** each has a CRC checksum. A torn last record is a crash during an
+  append, so it is cut off. Damage anywhere earlier stops the node, because cutting there
+  would silently drop committed data.
+- **`fsync`:** a plain write only reaches the operating system's cache, so every append is
+  synced before it counts. Transactions that arrive during a sync share the next one (group commit).
+- **Chained checksums:** each record includes the previous one's checksum. If a follower's last
+  checksum matches the leader's, their whole histories match. If not, it is refused.
+
 ## Try it in the web page
 
 | Do this | You see |
