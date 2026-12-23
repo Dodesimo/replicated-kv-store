@@ -1,4 +1,4 @@
-# Replicated key-value store
+# Single-leader replicated key-value store w/ append-only logs
 
 A distributed key-value store in C++20: one leader, any number of followers, a durable
 replication log, atomic transactions, and a web page that draws how each write travels
