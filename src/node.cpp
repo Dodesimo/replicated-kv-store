@@ -292,8 +292,53 @@ void Node::followOnce(HttpClient& client) {
 // ---- HTTP API -----------------------------------------------------------
 
 Response Node::route(const Request& req) {
-  if (req.method == "GET" && req.path == "/replicate") return handleReplicate(req);
+  const std::string &m = req.method, &path = req.path;
+  if (m == "GET" && path == "/replicate") return handleReplicate(req);
+  if (m == "GET" && path == "/kv") {
+    uint64_t limit = req.number("limit", 1000);
+    std::lock_guard lk(mu_);
+    std::string out = "{\"applied\":" + to_string(commit_) + ",\"total\":" + to_string(store_.data().size()) + ",\"data\":{";
+    bool comma = false;
+    for (auto& [k, v] : store_.data()) {
+      if (limit-- == 0) break;
+      out += (comma ? "," : "") + quote(k) + ":" + quote(v);
+      comma = true;
+    }
+    return {200, out + "}}", "application/json", {}};
+  }
+  if (path.rfind("/kv/", 0) == 0 && path.size() > 4) {
+    std::string key = urlDecode(path.substr(4));
+    if (!validUtf8(key) || !validUtf8(req.body)) return failure(400, "keys and values must be UTF-8");
+    if (m == "GET") return handleRead(key);
+    if (m == "PUT") return handleTxn({{OpType::Put, key, req.body}});
+    if (m == "DELETE") return handleTxn({{OpType::Delete, key, ""}});
+  }
   return failure(404, "no such endpoint");
+}
+
+Response Node::handleTxn(std::vector<Op> ops) {
+  // Followers never take writes. Point the client to the leader instead.
+  if (!cfg_.isLeader()) {
+    Response r = failure(421, "writes go to the leader");
+    r.body = "{\"error\":\"writes go to the leader\",\"leader\":" +
+             quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)) + "}";
+    return r;
+  }
+  TxnResult r = submit(std::move(ops));
+  const char* name = r.outcome == Outcome::Committed ? "committed" : r.outcome == Outcome::Aborted ? "aborted" : "pending";
+  int status = r.outcome == Outcome::Committed ? 200 : r.outcome == Outcome::Aborted ? 409 : 202;
+  return {status, std::string("{\"status\":\"") + name + "\",\"index\":" + to_string(r.index) + "}", "application/json", {}};
+}
+
+Response Node::handleRead(const std::string& key) {
+  std::unique_lock lk(mu_);
+  // Value and position come from the same moment, so the client can tell how fresh it is.
+  uint64_t applied = commit_;
+  auto v = store_.get(key);
+  lk.unlock();
+  return {v ? 200 : 404,
+          "{\"key\":" + quote(key) + ",\"value\":" + (v ? quote(*v) : "null") + ",\"applied\":" + to_string(applied) + "}",
+          "application/json", {}};
 }
 
 }  // namespace kv
