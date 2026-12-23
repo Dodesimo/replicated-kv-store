@@ -57,9 +57,47 @@ struct TempDir {
   std::string operator/(const std::string& s) const { return (path / s).string(); }
 };
 
+static Op put(std::string k, std::string v) { return {OpType::Put, std::move(k), std::move(v)}; }
+static Op del(std::string k) { return {OpType::Delete, std::move(k), ""}; }
+static Op check(std::string k, std::string v) { return {OpType::Check, std::move(k), std::move(v)}; }
+static Op checkAbsent(std::string k) { return {OpType::Check, std::move(k), "", true}; }
+
+// Three chained frames, as they would be in a file.
+static std::vector<std::string> frames(int n) {
+  std::vector<std::string> out;
+  uint32_t prev = 0;
+  for (int i = 1; i <= n; i++) {
+    Entry e{uint64_t(i), prev, 0, {put("k" + std::to_string(i), "v")}};
+    out.push_back(encodeFrame(e));
+    prev = e.crc;
+  }
+  return out;
+}
+
 // ---- log ----------------------------------------------------------------
 
 TEST("crc32 matches the standard check value") { CHECK(crc32("123456789") == 0xCBF43926u); }
+
+TEST("an entry survives encoding, including binary data") {
+  Entry e{7, 42, 0, {put("a", std::string("\0\xff\n", 3)), del("b"), check("c", ""), checkAbsent("d")}};
+  std::string f = encodeFrame(e);
+  size_t pos = 0;
+  Entry d;
+  CHECK(decodeFrame(f, pos, d) == Decode::Ok);
+  CHECK(pos == f.size() && d.index == 7 && d.prevCrc == 42 && d.crc == e.crc && d.ops == e.ops);
+}
+
+TEST("every flipped byte and every truncation of a frame is detected") {
+  std::string f = frames(1)[0];
+  for (size_t i = 0; i < f.size(); i++) {
+    std::string bad = f;
+    bad[i] ^= 0x40;
+    size_t pos = 0;
+    Entry d;
+    CHECK(decodeFrame(bad, pos, d) != Decode::Ok && pos == 0);
+    CHECK(decodeFrame(std::string_view(f).substr(0, i), pos, d) == Decode::Incomplete);
+  }
+}
 
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
