@@ -17,6 +17,83 @@ What it leaves out is at the [end](#not-implemented).
 
 Data lives in `data/`; delete it to start empty. `PORT` and `DATA` override the defaults.
 
+## High-level flow and code paths
+
+```mermaid
+flowchart TD
+  C["client"] -->|"POST /txn, PUT or DELETE /kv/KEY"| H["Node::route, Node::handleTxn"]
+  subgraph leader
+    H --> S["Node::submit: queue, then wait"]
+    S --> W["Node::writerLoop: number and encode"]
+    W --> D["Wal::append: write and fsync"]
+    D --> R["Node::handleReplicate: send entries, record acks"]
+    R --> A["Node::advanceCommit: majority has it?"]
+    A --> P["Node::applyUpTo, Store::apply"]
+  end
+  subgraph follower
+    F["Node::followOnce: ask from N"] --> FD["Wal::append: write and fsync"]
+    FD --> FP["Node::applyUpTo, Store::apply"]
+  end
+  R -->|"entries and commit index"| F
+  FD -->|"next request acknowledges"| R
+  P -->|"committed or aborted"| C
+```
+
+Functions are in [`src/node.cpp`](src/node.cpp) unless another file is named. Every request,
+from a client or a follower, arrives through `HttpServer::serve` ([`src/http.cpp`](src/http.cpp)),
+then `Node::handle` (origin check) and `Node::route` (picks the handler).
+
+### Write, on the leader
+
+| Step | Code path |
+| --- | --- |
+| 1. Parse the request into `Op`s | `parseTxn` for `POST /txn`; `route` builds the single `Op` for `PUT` and `DELETE` |
+| 2. Queue it and block the client's thread | `handleTxn` → `submit` |
+| 3. Take everything queued, number it, encode it | `writerLoop` → `encodeFrame` (`src/log.cpp`) |
+| 4. Write and sync to disk, once per batch | `Wal::append` → `syncFd` (`src/log.cpp`) |
+| 5. Add it to `log_`, wake waiting followers | `writerLoop` → `cv_.notify_all` |
+| 6. A follower's next request acknowledges it | `handleReplicate` sets `Follower::match` → `advanceCommit` |
+| 7. A majority has it: commit and apply | `advanceCommit` → `applyUpTo` → `Store::apply` (`src/store.h`) |
+| 8. Wake the client's thread and answer | `submit` returns → `handleTxn` sends 200, 409 or 202 |
+
+### Replication, on a follower
+
+| Step | Code path |
+| --- | --- |
+| 1. Ask for the log from the next index | `followLoop` → `followOnce` → `HttpClient::request` (`src/http.cpp`) |
+| 2. The leader answers now, or holds the request until there is news | `handleReplicate` on the leader |
+| 3. Check each entry's checksum, index and link | `followOnce` → `decodeFrame` (`src/log.cpp`) |
+| 4. Write and sync to disk, then add to `log_` | `followOnce` → `Wal::append` |
+| 5. Apply what the leader says is committed | `followOnce` → `applyUpTo` → `Store::apply` |
+| 6. Ask again, which acknowledges step 4 | back to step 1 |
+
+### Read, on any replica
+
+`route` → `handleRead` → `ready` (503 while recovering) → `Store::get`. `GET /kv` is handled
+inside `route` itself, with the same `ready` check. Reads never touch the disk or another node.
+
+### Startup and recovery
+
+| Step | Code path |
+| --- | --- |
+| 1. Read the flags | `main` ([`src/main.cpp`](src/main.cpp)) → `Config` |
+| 2. Lock the log file and check every record | `Node::Node` → `Wal::Wal` → `Wal::recover` → `decodeFrame` |
+| 3. Cut a half-written last record, or refuse a damaged log | `Wal::recover` → `intactRecordAfter` |
+| 4. Load entries into `log_` without applying them | `Node::Node` sets `bootLast_` |
+| 5. Start serving, and start the role's thread | `Node::start` → `writerLoop` or `followLoop` |
+| 6. Apply the recovered log once it is known to be committed | `advanceCommit` on the leader, `followOnce` on a follower → `applyUpTo` |
+
+### When something fails
+
+| Failure | Code path |
+| --- | --- |
+| Write sent to a follower | `handleTxn` answers 421 with the leader's address |
+| No majority within 5 seconds | `submit` times out → `handleTxn` answers 202 |
+| A `check` doesn't hold | `Store::apply` returns false → `applyUpTo` marks the entry aborted → 409 |
+| Disk write or `fsync` fails | `Wal::append` throws → `writerLoop` or `followOnce` calls `std::abort` |
+| Leader unreachable | `followOnce` throws → `followLoop` waits 1 second and retries |
+| Follower's history differs | `handleReplicate` answers 409 and sets `Follower::diverged` |
+
 ## The life of one write
 
 ```mermaid
