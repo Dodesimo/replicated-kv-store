@@ -7,10 +7,24 @@
 #include <filesystem>
 #include <stdexcept>
 
+#include "json.h"
+
 namespace kv {
 namespace {
 
+using std::to_string;
+using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
+
+constexpr size_t kMaxBatch = 1u << 20;
+
+uint64_t nowMs() {
+  return uint64_t(std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count());
+}
+
+Response failure(int status, const std::string& why) {
+  return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
+}
 
 }  // namespace
 
@@ -22,10 +36,13 @@ Node::Node(Config cfg) : cfg_(std::move(cfg)) {
     std::string frame = encodeFrame(e);
     log_.push_back({std::move(e), std::move(frame)});
   }
+  for (auto& id : cfg_.followers) followers_[id];
 }
 
 void Node::start() {
+  port_ = server_.start(cfg_.host, cfg_.port, [this](const Request& r) { return route(r); });
   std::lock_guard lk(mu_);
+  self_ = cfg_.advertise.empty() ? cfg_.host + ":" + to_string(port_) : cfg_.advertise;
   started_ = true;
   advanceCommit();
   worker_ = std::thread([this] { writerLoop(); });
@@ -40,6 +57,7 @@ void Node::stop() {
   }
   cv_.notify_all();
   worker_.join();
+  server_.stop();
 }
 
 uint64_t Node::lastIndex() const {
@@ -133,6 +151,45 @@ void Node::writerLoop() {
     advanceCommit();
     cv_.notify_all();
   }
+}
+
+Response Node::handleReplicate(const Request& req) {
+  if (!cfg_.isLeader()) return failure(421, "not the leader");
+  std::string id = req.param("follower");
+  uint64_t from = req.number("from", 0), known = req.number("commit", 0);
+  std::unique_lock lk(mu_);
+  auto it = followers_.find(id);
+  if (it == followers_.end()) return failure(403, "unknown follower " + id);
+  if (from == 0) return failure(400, "from must be at least 1");
+  Follower& f = it->second;
+  f.addr = req.param("addr");
+  f.lastSeenMs = nowMs();
+  if (from > log_.size() + 1) return failure(409, id + " is ahead of the leader");
+  // Asking for `from` means everything before it is safely on that follower's disk.
+  f.match = from - 1;
+  f.commit = known;
+  advanceCommit();
+
+  // Long poll: answer when there is something new to say.
+  cv_.wait_for(lk, milliseconds(cfg_.pollMs),
+               [&] { return stopping_ || log_.size() >= from || commit_ > known; });
+  if (stopping_) return failure(503, "shutting down");
+  Response res;
+  res.type = "application/octet-stream";
+  // Send as much as fits, but always at least one entry.
+  uint64_t next = from;
+  while (next <= log_.size() && (next == from || res.body.size() + log_[next - 1].frame.size() <= kMaxBatch))
+    res.body += log_[next++ - 1].frame;
+  f.lastSeenMs = nowMs();
+  res.headers = {{"X-Commit", to_string(commit_)}};
+  return res;
+}
+
+// ---- HTTP API -----------------------------------------------------------
+
+Response Node::route(const Request& req) {
+  if (req.method == "GET" && req.path == "/replicate") return handleReplicate(req);
+  return failure(404, "no such endpoint");
 }
 
 }  // namespace kv

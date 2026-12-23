@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "http.h"
 #include "log.h"
 #include "store.h"
 
@@ -48,6 +49,7 @@ class Node {
   void start();
   void stop();
 
+  int port() const { return port_; }
   uint64_t lastIndex() const;
   uint64_t commitIndex() const;
   std::optional<std::string> get(const std::string& key) const;
@@ -67,12 +69,24 @@ class Node {
     std::vector<Op> ops;
     uint64_t index = 0;
   };
+  struct Follower {
+    std::string addr;
+    uint64_t match = 0;   // highest index known to be on its disk
+    uint64_t commit = 0;  // commit index it reported
+    uint64_t lastSeenMs = 0;
+  };
+
+  Response route(const Request& req);
+  Response handleReplicate(const Request& req);
   void writerLoop();
   void advanceCommit();              // needs mu_
   void applyUpTo(uint64_t index);    // needs mu_
 
   const Config cfg_;
   std::unique_ptr<Wal> wal_;  // used only by the writer / follower thread
+  HttpServer server_;
+  int port_ = 0;
+  std::string self_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
@@ -81,6 +95,7 @@ class Node {
   uint64_t commit_ = 0;      // entries up to here are committed and applied
   Store store_;
   std::deque<std::shared_ptr<Pending>> queue_;
+  std::map<std::string, Follower> followers_;
   std::thread worker_;
 };
 
