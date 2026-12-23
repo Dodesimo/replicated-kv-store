@@ -382,6 +382,33 @@ TEST("cluster: readers on every replica never see half a transaction") {
   CHECK(!torn);
 }
 
+TEST("trace: every receive is stamped after its send, and replication is recorded") {
+  Cluster c;
+  HttpClient http("127.0.0.1", c.port);
+  CHECK(http.request("PUT", "/kv/a", "1").status == 200);
+  CHECK(c.converged());
+  std::map<std::string, double> sent;
+  std::vector<Json> events;
+  auto collect = [&](Node& n) {
+    Json all = Json::parse(n.trace().json(0));
+    for (const Json& e : all.find("events")->items) {
+      if (e.find("kind")->str == "send") sent[e.find("msg")->str] = e.find("time")->number;
+      events.push_back(e);
+    }
+  };
+  collect(*c.leader);
+  for (auto& [id, f] : c.followers) collect(*f);
+  std::set<std::string> receivedEntries;
+  for (Json& e : events) {
+    if (e.find("kind")->str != "recv" || e.find("peer")->str == "client") continue;
+    auto it = sent.find(e.find("msg")->str);
+    if (it == sent.end()) continue;  // sent after that node's trace was collected
+    CHECK(it->second < e.find("time")->number);
+    if (e.find("type")->str == "entries" && e.find("last")->number == 1) receivedEntries.insert(e.find("msg")->str);
+  }
+  CHECK(receivedEntries.size() >= 2);
+}
+
 TEST("http api: transactions, errors and routing") {
   Cluster c(1);
   HttpClient l("127.0.0.1", c.port), f("127.0.0.1", c.followers["f1"]->port());

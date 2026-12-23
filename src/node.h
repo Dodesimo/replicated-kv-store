@@ -18,6 +18,7 @@
 #include "http.h"
 #include "log.h"
 #include "store.h"
+#include "trace.h"
 
 namespace kv {
 
@@ -55,10 +56,11 @@ class Node {
   std::optional<std::string> get(const std::string& key) const;
   std::map<std::string, std::string> snapshot() const;
   std::string error() const;
+  Trace& trace() { return trace_; }
 
   // Leader only. Pending means the entry was not acknowledged by a quorum in
   // time: it stays in the log and commits once enough followers return.
-  TxnResult submit(std::vector<Op> ops);
+  TxnResult submit(std::vector<Op> ops, const std::string& msg = "");
 
   // Fault injection, follower only.
   void setPartitioned(bool on);
@@ -72,6 +74,7 @@ class Node {
   };
   struct Pending {
     std::vector<Op> ops;
+    std::string msg;
     uint64_t index = 0;
   };
   struct Follower {
@@ -97,6 +100,7 @@ class Node {
   bool ready() const { return commit_ >= bootLast_; }
 
   const Config cfg_;
+  Trace trace_;
   std::unique_ptr<Wal> wal_;  // used only by the writer / follower thread
   HttpServer server_;
   int port_ = 0;

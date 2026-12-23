@@ -27,6 +27,25 @@ Response failure(int status, const std::string& why) {
   return {status, "{\"error\":" + quote(why) + "}", "application/json", {}};
 }
 
+std::string shorten(std::string s) {
+  if (s.size() <= 40) return s;
+  size_t n = 38;
+  while (n && (uint8_t(s[n]) >> 6) == 2) n--;  // do not split a UTF-8 character
+  return s.substr(0, n) + "…";
+}
+
+std::string describe(const std::vector<Op>& ops) {
+  std::string out;
+  for (const Op& op : ops) {
+    if (!out.empty()) out += ", ";
+    if (op.type == OpType::Put) out += "put " + op.key + "=" + op.value;
+    if (op.type == OpType::Delete) out += "delete " + op.key;
+    if (op.type == OpType::Check) out += "check " + op.key + (op.absent ? " absent" : "=" + op.value);
+    if (out.size() > 40) break;
+  }
+  return shorten(out);
+}
+
 std::string opJson(const Op& op) {
   const char* name = op.type == OpType::Put ? "put" : op.type == OpType::Delete ? "delete" : "check";
   std::string out = std::string("{\"op\":\"") + name + "\",\"key\":" + quote(op.key);
@@ -90,6 +109,10 @@ Node::Node(Config cfg) : cfg_(std::move(cfg)) {
   }
   bootLast_ = log_.size();
   for (auto& id : cfg_.followers) followers_[id];
+  if (!log_.empty() || wal_->truncatedBytes())
+    trace_.add({"note", "", "", "", 1, log_.size(), 0,
+                "recovered " + to_string(log_.size()) + " entries" +
+                    (wal_->truncatedBytes() ? ", cut a torn record" : "")});
 }
 
 void Node::start() {
@@ -145,10 +168,15 @@ std::string Node::error() const {
 
 void Node::applyUpTo(uint64_t index) {
   if (index <= commit_) return;
+  uint64_t first = commit_ + 1;
+  std::string aborted;
   while (commit_ < index) {
     Record& r = log_[commit_++];
     r.aborted = !store_.apply(r.entry);
+    if (r.aborted) aborted += " #" + to_string(commit_);
   }
+  trace_.add({cfg_.isLeader() ? "commit" : "apply", "", "", "", first, commit_, commit_,
+              aborted.empty() ? "" : "aborted" + aborted});
   cv_.notify_all();
 }
 
@@ -164,10 +192,11 @@ void Node::advanceCommit() {
 
 // ---- leader -------------------------------------------------------------
 
-TxnResult Node::submit(std::vector<Op> ops) {
+TxnResult Node::submit(std::vector<Op> ops, const std::string& msg) {
   if (!cfg_.isLeader()) throw std::logic_error("submit on a follower");
   auto p = std::make_shared<Pending>();
   p->ops = std::move(ops);
+  p->msg = msg;
   std::unique_lock lk(mu_);
   queue_.push_back(p);
   cv_.notify_all();
@@ -194,7 +223,7 @@ void Node::writerLoop() {
     lk.unlock();
 
     std::vector<Record> records;
-    std::string bytes;
+    std::string bytes, msgs;
     for (auto& p : batch) {
       Record r;
       r.entry.index = first + records.size();
@@ -203,6 +232,7 @@ void Node::writerLoop() {
       r.frame = encodeFrame(r.entry);
       prev = r.entry.crc;
       bytes += r.frame;
+      msgs += (records.empty() ? "" : ",") + p->msg;
       records.push_back(std::move(r));
     }
     try {
@@ -219,6 +249,7 @@ void Node::writerLoop() {
       batch[i]->index = first + i;
       log_.push_back(std::move(records[i]));
     }
+    trace_.add({"append", msgs, "", "", first, log_.size(), commit_, ""});
     advanceCommit();
     cv_.notify_all();
   }
@@ -226,7 +257,7 @@ void Node::writerLoop() {
 
 Response Node::handleReplicate(const Request& req) {
   if (!cfg_.isLeader()) return failure(421, "not the leader");
-  std::string id = req.param("follower");
+  std::string id = req.param("follower"), msg = req.param("msg");
   uint64_t from = req.number("from", 0), known = req.number("commit", 0), crc = req.number("crc", 0);
   std::unique_lock lk(mu_);
   auto it = followers_.find(id);
@@ -241,6 +272,7 @@ Response Node::handleReplicate(const Request& req) {
     f.match = 0;
     return failure(409, "log of " + id + " does not match the leader's");
   }
+  trace_.add({"recv", msg, "fetch", id, from, from - 1, known, ""}, req.number("time", 0));
   // Asking for `from` means everything before it is safely on that follower's disk.
   f.match = from - 1;
   f.commit = known;
@@ -257,7 +289,9 @@ Response Node::handleReplicate(const Request& req) {
   while (next <= log_.size() && (next == from || res.body.size() + log_[next - 1].frame.size() <= kMaxBatch))
     res.body += log_[next++ - 1].frame;
   f.lastSeenMs = nowMs();
-  res.headers = {{"X-Commit", to_string(commit_)}};
+  uint64_t time = trace_.add({"send", msg + "r", "entries", id, from, next - 1, commit_,
+                              next == from && commit_ == known ? "idle" : ""});
+  res.headers = {{"X-Commit", to_string(commit_)}, {"X-Time", to_string(time)}};
   return res;
 }
 
@@ -299,9 +333,11 @@ void Node::followOnce(HttpClient& client) {
     crc = log_.empty() ? 0 : log_.back().entry.crc;
     self = self_;
   }
+  std::string msg = trace_.newMessage();
+  uint64_t time = trace_.add({"send", msg, "fetch", "leader", from, from - 1, known, ""});
   Response res = client.request(
       "GET", "/replicate?follower=" + urlEncode(cfg_.id) + "&addr=" + urlEncode(self) + "&from=" + to_string(from) +
-                 "&crc=" + to_string(crc) + "&commit=" + to_string(known));
+                 "&crc=" + to_string(crc) + "&commit=" + to_string(known) + "&msg=" + msg + "&time=" + to_string(time));
   if (res.status != 200) {
     Json j = Json::parse(res.body);
     const Json* why = j.find("error");
@@ -330,6 +366,9 @@ void Node::followOnce(HttpClient& client) {
     records.push_back(std::move(r));
   }
   uint64_t last = from - 1 + records.size();
+  trace_.add({"recv", msg + "r", "entries", "leader", from, last, leaderCommit,
+              records.empty() && leaderCommit == known ? "idle" : ""},
+             parseNumber(header(res.headers, "x-time")));
   // Disk first, memory second. Our next request will promise that we have these.
   if (!records.empty()) {
     try {
@@ -341,7 +380,10 @@ void Node::followOnce(HttpClient& client) {
   }
   std::lock_guard lk(mu_);
   error_.clear();
-  for (Record& r : records) log_.push_back(std::move(r));
+  if (!records.empty()) {
+    for (Record& r : records) log_.push_back(std::move(r));
+    trace_.add({"append", "", "", "", from, last, commit_, ""});
+  }
   // The leader may have committed further than what fit in this batch.
   applyUpTo(std::min(leaderCommit, last));
 }
@@ -350,6 +392,7 @@ void Node::setPartitioned(bool on) {
   std::lock_guard lk(mu_);
   if (partitioned_ == on) return;
   partitioned_ = on;
+  trace_.add({"note", "", "", "", 1, 0, commit_, on ? "disconnected" : "reconnected"});
   if (on && client_) client_->abort();
   cv_.notify_all();
 }
@@ -377,6 +420,7 @@ Response Node::handle(const Request& req) {
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;
   if (m == "GET" && path == "/status") return statusJson();
+  if (m == "GET" && path == "/trace") return {200, trace_.json(req.number("since", 0)), "application/json", {}};
   if (m == "GET" && path == "/log") return logJson(req.number("from", 1), req.number("limit", 100));
   if (m == "GET" && path == "/replicate") return handleReplicate(req);
   if (m == "POST" && path == "/txn") return handleTxn(parseTxn(req.body));
@@ -417,19 +461,26 @@ Response Node::handleTxn(std::vector<Op> ops) {
              quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)) + "}";
     return r;
   }
-  TxnResult r = submit(std::move(ops));
+  std::string msg = trace_.newMessage();
+  trace_.add({"recv", msg, "write", "client", 1, 0, 0, describe(ops)});
+  TxnResult r = submit(std::move(ops), msg);
   const char* name = r.outcome == Outcome::Committed ? "committed" : r.outcome == Outcome::Aborted ? "aborted" : "pending";
+  trace_.add({"send", msg + "r", "reply", "client", r.index, r.index, 0, name});
   int status = r.outcome == Outcome::Committed ? 200 : r.outcome == Outcome::Aborted ? 409 : 202;
   return {status, std::string("{\"status\":\"") + name + "\",\"index\":" + to_string(r.index) + "}", "application/json", {}};
 }
 
 Response Node::handleRead(const std::string& key) {
+  std::string msg = trace_.newMessage();
+  trace_.add({"recv", msg, "read", "client", 1, 0, 0, shorten("get " + key)});
   std::unique_lock lk(mu_);
   // Value and position come from the same moment, so the client can tell how fresh it is.
   uint64_t applied = commit_;
   bool ok = ready();
   auto v = store_.get(key);
   lk.unlock();
+  trace_.add({"send", msg + "r", "value", "client", 1, 0, applied,
+              !ok ? "still recovering" : v ? shorten(key + "=" + *v) : shorten(key + " not found")});
   if (!ok) return failure(503, kRecovering);
   return {v ? 200 : 404,
           "{\"key\":" + quote(key) + ",\"value\":" + (v ? quote(*v) : "null") + ",\"applied\":" + to_string(applied) + "}",
