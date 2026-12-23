@@ -62,6 +62,17 @@ std::vector<Op> parseTxn(const std::string& body) {
   return ops;
 }
 
+// Browsers send Origin on cross-site requests. Only pages served from this
+// machine, or by this node, may talk to it.
+bool originAllowed(const std::string& origin, const std::string& host) {
+  size_t p = origin.find("://");
+  if (p == std::string::npos) return false;
+  std::string h = origin.substr(p + 3);
+  if (h == host) return true;
+  h = h.substr(0, h.rfind(':'));
+  return h == "127.0.0.1" || h == "localhost";
+}
+
 std::string header(const Headers& h, const std::string& name) {
   auto it = h.find(name);
   return it == h.end() ? "" : it->second;
@@ -82,7 +93,7 @@ Node::Node(Config cfg) : cfg_(std::move(cfg)) {
 }
 
 void Node::start() {
-  port_ = server_.start(cfg_.host, cfg_.port, [this](const Request& r) { return route(r); });
+  port_ = server_.start(cfg_.host, cfg_.port, [this](const Request& r) { return handle(r); });
   std::lock_guard lk(mu_);
   self_ = cfg_.advertise.empty() ? cfg_.host + ":" + to_string(port_) : cfg_.advertise;
   started_ = true;
@@ -327,6 +338,19 @@ void Node::followOnce(HttpClient& client) {
 }
 
 // ---- HTTP API -----------------------------------------------------------
+
+Response Node::handle(const Request& req) {
+  std::string origin = header(req.headers, "origin");
+  // No Origin means curl or another node, not a web page.
+  if (origin.empty()) return route(req);
+  if (!originAllowed(origin, header(req.headers, "host"))) return failure(403, "origin not allowed");
+  Response res = req.method == "OPTIONS" ? Response{204, "", "text/plain", {}} : route(req);
+  res.headers["Access-Control-Allow-Origin"] = origin;
+  res.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE";
+  res.headers["Access-Control-Allow-Headers"] = "Content-Type";
+  res.headers["Vary"] = "Origin";
+  return res;
+}
 
 Response Node::route(const Request& req) {
   const std::string &m = req.method, &path = req.path;

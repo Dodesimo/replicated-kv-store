@@ -385,6 +385,16 @@ TEST("http api: transactions, errors and routing") {
   CHECK(c.leader->lastIndex() == 2);
 }
 
+TEST("http api: other web sites cannot write") {
+  Cluster c(1);
+  HttpClient l("127.0.0.1", c.port);
+  CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "https://evil.example"}}).status == 403);
+  CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "http://127.0.0.1.evil.example:80"}}).status == 403);
+  CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "null"}}).status == 403);
+  CHECK(c.leader->lastIndex() == 0);
+  CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "http://localhost:9000"}}).status == 200);
+}
+
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
   for (auto& [name, fn] : tests()) {

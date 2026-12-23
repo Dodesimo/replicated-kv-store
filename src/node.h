@@ -78,6 +78,7 @@ class Node {
     bool diverged = false;
   };
 
+  Response handle(const Request& req);
   Response route(const Request& req);
   Response handleTxn(std::vector<Op> ops);
   Response handleRead(const std::string& key);
