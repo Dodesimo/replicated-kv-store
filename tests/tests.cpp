@@ -136,6 +136,26 @@ TEST("wal: damage before the end is refused, not cut off") {
   CHECK(slurp(dir / "w") == data);
 }
 
+TEST("wal: a damaged length is not mistaken for a torn record") {
+  auto f = frames(3);
+  std::string good = f[0] + f[1] + f[2];
+  auto refused = [&](const std::string& data) {
+    TempDir dir;
+    spit(dir / "w", data);
+    return throws([&] { Wal w(dir / "w"); }) && slurp(dir / "w") == data;
+  };
+  // Every single-bit error in the first two records, length field included.
+  for (size_t bit = 0; bit < (f[0].size() + f[1].size()) * 8; bit++) {
+    std::string bad = good;
+    bad[bit / 8] ^= char(1 << (bit % 8));
+    CHECK(refused(bad));
+  }
+  // A length that reaches exactly to the end makes record 2 look like the last one.
+  std::string bad = good;
+  bad[f[0].size()] = char(f[1].size() + f[2].size() - 8);
+  CHECK(refused(bad));
+}
+
 TEST("wal: missing record breaks the chain") {
   auto f = frames(3);
   TempDir dir;
