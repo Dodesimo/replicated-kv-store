@@ -11,8 +11,6 @@ using Json = nlohmann::json;
 // replacement character than take the node down.
 inline std::string toText(const Json& j) { return j.dump(-1, ' ', false, Json::error_handler_t::replace); }
 
-inline std::string quote(const std::string& s) { return toText(Json(s)); }
-
 inline bool validUtf8(const std::string& s) {
   try {
     (void)Json(s).dump();

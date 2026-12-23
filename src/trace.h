@@ -56,19 +56,15 @@ class Trace {
   }
   std::string json(uint64_t since) const {
     std::lock_guard lk(mu_);
-    std::string out = "{\"boot\":" + quote(boot_) + ",\"seq\":" + std::to_string(seq_) + ",\"events\":[";
-    bool comma = false;
+    Json events = Json::array();
     for (const Event& e : events_) {
       if (e.seq <= since) continue;
-      if (comma) out += ',';
-      comma = true;
-      out += "{\"seq\":" + std::to_string(e.seq) + ",\"time\":" + std::to_string(e.time) +
-             ",\"kind\":" + quote(e.kind) + ",\"msg\":" + quote(e.msg) + ",\"type\":" + quote(e.type) +
-             ",\"peer\":" + quote(e.peer) + ",\"first\":" + std::to_string(e.first) +
-             ",\"last\":" + std::to_string(e.last) + ",\"commit\":" + std::to_string(e.commit) +
-             ",\"text\":" + quote(e.text) + "}";
+      events.push_back({{"seq", e.seq},     {"time", e.time},   {"kind", e.kind},
+                        {"msg", e.msg},     {"type", e.type},   {"peer", e.peer},
+                        {"first", e.first}, {"last", e.last},   {"commit", e.commit},
+                        {"text", e.text}});
     }
-    return out + "]}";
+    return toText({{"boot", boot_}, {"seq", seq_}, {"events", std::move(events)}});
   }
 
  private:
