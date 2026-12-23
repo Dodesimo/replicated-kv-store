@@ -8,8 +8,10 @@ FLAGS := -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -pthread -MMD 
 LIB := $(B)/log.o $(B)/json.o $(B)/http.o $(B)/node.o
 
 .PHONY: all test sanitize clean
-all: $(B)/tests
+all: $(B)/kvnode
 
+$(B)/kvnode: $(LIB) $(B)/main.o
+	$(CXX) $(FLAGS) $(CXXFLAGS) $^ -o $@
 $(B)/tests: $(LIB) $(B)/tests.o
 	$(CXX) $(FLAGS) $(CXXFLAGS) $^ -o $@
 $(B)/%.o: src/%.cpp | $(B)
@@ -19,7 +21,7 @@ $(B)/tests.o: tests/tests.cpp | $(B)
 $(B):
 	mkdir -p $@
 
-test: $(B)/tests
+test: $(B)/tests $(B)/kvnode
 	$(B)/tests
 sanitize:
 	$(MAKE) SAN=thread build/thread/tests && build/thread/tests
