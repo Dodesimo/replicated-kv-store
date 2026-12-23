@@ -75,6 +75,7 @@ class Node {
     uint64_t match = 0;   // highest index known to be on its disk
     uint64_t commit = 0;  // commit index it reported
     uint64_t lastSeenMs = 0;
+    bool diverged = false;
   };
 
   Response route(const Request& req);

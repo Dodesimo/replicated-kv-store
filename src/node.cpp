@@ -179,7 +179,7 @@ void Node::writerLoop() {
 Response Node::handleReplicate(const Request& req) {
   if (!cfg_.isLeader()) return failure(421, "not the leader");
   std::string id = req.param("follower");
-  uint64_t from = req.number("from", 0), known = req.number("commit", 0);
+  uint64_t from = req.number("from", 0), known = req.number("commit", 0), crc = req.number("crc", 0);
   std::unique_lock lk(mu_);
   auto it = followers_.find(id);
   if (it == followers_.end()) return failure(403, "unknown follower " + id);
@@ -187,7 +187,12 @@ Response Node::handleReplicate(const Request& req) {
   Follower& f = it->second;
   f.addr = req.param("addr");
   f.lastSeenMs = nowMs();
-  if (from > log_.size() + 1) return failure(409, id + " is ahead of the leader");
+  // The crcs form a chain, so equal crcs at one index mean equal logs up to it.
+  f.diverged = from - 1 > log_.size() || (from > 1 && log_[from - 2].entry.crc != crc);
+  if (f.diverged) {
+    f.match = 0;
+    return failure(409, "log of " + id + " does not match the leader's");
+  }
   // Asking for `from` means everything before it is safely on that follower's disk.
   f.match = from - 1;
   f.commit = known;
@@ -247,7 +252,7 @@ void Node::followOnce(HttpClient& client) {
   }
   Response res = client.request(
       "GET", "/replicate?follower=" + urlEncode(cfg_.id) + "&addr=" + urlEncode(self) + "&from=" + to_string(from) +
-                 "&commit=" + to_string(known));
+                 "&crc=" + to_string(crc) + "&commit=" + to_string(known));
   if (res.status != 200) {
     Json j = Json::parse(res.body);
     const Json* why = j.find("error");

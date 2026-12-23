@@ -312,6 +312,18 @@ TEST("cluster: everything survives a restart of all nodes") {
   CHECK(c.leader->submit({put("x", "y")}).index == 11);
 }
 
+TEST("cluster: a follower with a different history is refused") {
+  Cluster c(2, false);
+  fs::create_directories(c.dir / "f1");
+  Entry e{1, 0, 0, {put("alien", "1")}};
+  { Wal(c.dir / "f1/log.wal").append(encodeFrame(e)); }
+  c.startFollower("f1");
+  c.startFollower("f2");
+  c.leader->submit({put("a", "1")});
+  CHECK(eventually([&] { return c.followers["f1"]->error().find("does not match") != std::string::npos; }));
+  CHECK(!c.followers["f1"]->get("alien") && !c.followers["f1"]->get("a"));
+}
+
 TEST("cluster: concurrent increments with check-and-put lose nothing") {
   Cluster c;
   c.leader->submit({put("n", "0")});
