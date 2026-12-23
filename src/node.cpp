@@ -87,8 +87,14 @@ void Node::applyUpTo(uint64_t index) {
   cv_.notify_all();
 }
 
+// An entry is committed once a majority of the replicas, leader included, have
+// it on disk. Only the leader decides this.
 void Node::advanceCommit() {
-  applyUpTo(log_.size());
+  // Sort how far everyone got, highest first. The middle one is what a majority has.
+  std::vector<uint64_t> have{log_.size()};
+  for (auto& [id, f] : followers_) have.push_back(f.match);
+  std::sort(have.rbegin(), have.rend());
+  applyUpTo(have[have.size() / 2]);
 }
 
 // ---- leader -------------------------------------------------------------
