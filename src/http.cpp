@@ -23,6 +23,7 @@ namespace {
 
 constexpr size_t kMaxHead = 64u << 10;
 constexpr size_t kMaxRequestBody = 4u << 20;
+constexpr size_t kMaxResponseBody = 64u << 20;
 constexpr size_t kMaxConns = 256;
 
 // No batching delay, no SIGPIPE when the other side hangs up, no waiting forever.
@@ -278,6 +279,56 @@ void HttpServer::serve(int fd) {
     bool keep = lower(req.headers["connection"]) != "close" && line.back() != '0';
     if (!sendResponse(fd, res, keep) || !keep) return;
   }
+}
+
+void HttpClient::connect() {
+  if (fd_ >= 0) return;
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host_.c_str(), std::to_string(port_).c_str(), &hints, &res) != 0)
+    throw std::runtime_error("cannot resolve " + host_);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  tune(fd, timeoutMs_);
+  int rc = ::connect(fd, res->ai_addr, res->ai_addrlen);
+  freeaddrinfo(res);
+  if (rc != 0) {
+    ::close(fd);
+    throw std::runtime_error("cannot connect to " + host_ + ":" + std::to_string(port_));
+  }
+  std::lock_guard lk(mu_);
+  fd_ = fd;
+  buf_.clear();
+}
+
+void HttpClient::abort() {
+  std::lock_guard lk(mu_);
+  // Shut down but don't close: the other thread may still be using this fd.
+  if (fd_ >= 0) shutdown(fd_, SHUT_RDWR);
+}
+
+void HttpClient::close() {
+  std::lock_guard lk(mu_);
+  if (fd_ >= 0) ::close(fd_);
+  fd_ = -1;
+}
+
+Response HttpClient::request(const std::string& method, const std::string& target, const std::string& body,
+                             const Headers& headers) {
+  connect();
+  std::string out = method + " " + target + " HTTP/1.1\r\nHost: " + host_ + ":" + std::to_string(port_) +
+                    "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  for (auto& [k, v] : headers) out += k + ": " + v + "\r\n";
+  Response r;
+  std::string line;
+  if (!sendAll(fd_, out + "\r\n" + body) ||
+      readMessage(fd_, buf_, line, r.headers, r.body, kMaxResponseBody) != Read::Ok || line.size() < 12) {
+    close();
+    throw std::runtime_error("connection to " + host_ + ":" + std::to_string(port_) + " lost");
+  }
+  r.status = int(parseNumber(line.substr(9, 3)));
+  if (r.headers["connection"] == "close") close();
+  return r;
 }
 
 }  // namespace kv

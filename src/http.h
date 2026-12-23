@@ -1,4 +1,4 @@
-// Small blocking HTTP/1.1 server over POSIX sockets.
+// Small blocking HTTP/1.1 server and keep-alive client over POSIX sockets.
 #pragma once
 #include <atomic>
 #include <functional>
@@ -60,6 +60,28 @@ class HttpServer {
   std::thread acceptor_;
   std::mutex mu_;
   std::list<std::unique_ptr<Conn>> conns_;
+};
+
+// One persistent connection. request() may be used by one thread at a time;
+// abort() may be called from any thread to break a request in progress.
+class HttpClient {
+ public:
+  HttpClient(std::string host, int port, int timeoutMs = 30000)
+      : host_(std::move(host)), port_(port), timeoutMs_(timeoutMs) {}
+  ~HttpClient() { close(); }
+  void connect();  // no-op if connected; throws std::runtime_error
+  Response request(const std::string& method, const std::string& target, const std::string& body = "",
+                   const Headers& headers = {});
+  void abort();
+  void close();
+
+ private:
+  std::string host_;
+  int port_;
+  int timeoutMs_;
+  std::mutex mu_;  // guards fd_ against abort()
+  int fd_ = -1;
+  std::string buf_;
 };
 
 }  // namespace kv
