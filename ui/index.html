@@ -108,6 +108,9 @@ svg .halo { paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke
     <section>
       <div class="bar">
         <h2>Sequence diagram</h2>
+        <button id="prev" aria-label="Previous transaction">←</button>
+        <select id="focus" aria-label="What to show"></select>
+        <button id="next" aria-label="Next transaction">→</button>
       </div>
       <p id="title"></p>
       <div id="diagram"></div>
@@ -211,7 +214,7 @@ function render() {
     $("readNode").replaceChildren(...nodes.map(n => el("option", { value: n.id, textContent: "from " + n.id })));
     if (keep) $("readNode").value = keep;
   }
-  renderTape(); renderDiagram(); renderData();
+  renderTape(); renderFocus(); renderDiagram(); renderData();
 }
 
 function renderTape() {
@@ -239,6 +242,18 @@ function renderTape() {
 }
 
 function setFocus(f) { focus = f; render(); }
+
+function renderFocus() {
+  const first = entries.size ? Math.min(...entries.keys()) : 1;
+  if (changed("focus", [first, lastIndex])) {
+    const opts = [["latest", "Latest transaction"], ["all", "All recent activity"]];
+    for (let i = lastIndex; i >= first && i > 0; i--) opts.push([i, "Transaction #" + i]);
+    $("focus").replaceChildren(...opts.map(([value, textContent]) => el("option", { value, textContent })));
+  }
+  $("focus").value = focus;
+  $("prev").disabled = !(current() > first);
+  $("next").disabled = !(current() < lastIndex);
+}
 
 function renderData() {
   const live = nodes.filter(n => n.kv), main = nodes[0]?.kv;
@@ -471,6 +486,9 @@ $("read").onsubmit = async ev => {
   } catch { say("readResult", "bad", `${n.id} is unreachable.`); }
   refresh();
 };
+$("focus").onchange = () => setFocus(/^\d+$/.test($("focus").value) ? +$("focus").value : $("focus").value);
+$("prev").onclick = () => setFocus(current() - 1);
+$("next").onclick = () => setFocus(current() + 1);
 addEventListener("resize", renderDiagram);
 
 addOp();
