@@ -57,6 +57,22 @@ void syncFd(int fd, const std::string& path) {
   if (fsync(fd) != 0) fail("fsync " + path);
 }
 
+// Is there an intact record with a higher index somewhere after the bad one at start?
+// Its length can't be trusted to say where the next record begins, so try every byte.
+bool intactRecordAfter(std::string_view data, size_t start, uint64_t badIndex) {
+  constexpr size_t kMinFrame = 24;  // length, crc, index, prevCrc, op count
+  uint64_t mostRecords = (data.size() - start) / kMinFrame;
+  for (size_t p = start + 1; p + kMinFrame <= data.size(); p++) {
+    // A plausible index is rare, which keeps this from checksumming at every byte.
+    uint64_t index = Reader{data.substr(p + 8)}.num(8);
+    if (index <= badIndex || index - badIndex > mostRecords) continue;
+    Entry e;
+    size_t pos = p;
+    if (decodeFrame(data, pos, e) == Decode::Ok) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 uint32_t crc32(std::string_view data) {
@@ -183,6 +199,9 @@ void Wal::recover() {
       if (len > kMaxFrame || start + 8 + len != data.size())
         throw std::runtime_error(path_ + ": corrupt record at byte " + std::to_string(start));
     }
+    // A damaged length can make a record in the middle look like the last one.
+    if (intactRecordAfter(data, start, recovered_.size() + 1))
+      throw std::runtime_error(path_ + ": corrupt record at byte " + std::to_string(start));
     truncated_ = data.size() - start;
     if (ftruncate(fd_, off_t(start)) != 0) fail("truncate " + path_);
     syncFd(fd_, path_);
