@@ -1,4 +1,4 @@
-// The replication log: entry format and checksums.
+// The replication log: entry format, checksums and the durable write-ahead file.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -37,5 +37,21 @@ std::string encodeFrame(Entry& e);
 enum class Decode { Ok, Incomplete, Corrupt };
 // Decodes the frame at buf[pos]. Advances pos only on Ok.
 Decode decodeFrame(std::string_view buf, size_t& pos, Entry& out);
+
+// Append-only file. append() returns only once the bytes are on stable storage.
+class Wal {
+ public:
+  // Opens or creates the file.
+  explicit Wal(const std::string& path);
+  ~Wal();
+  Wal(const Wal&) = delete;
+  Wal& operator=(const Wal&) = delete;
+
+  void append(std::string_view frames);
+
+ private:
+  std::string path_;
+  int fd_ = -1;
+};
 
 }  // namespace kv

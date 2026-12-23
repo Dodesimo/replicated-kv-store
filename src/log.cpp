@@ -1,6 +1,14 @@
 #include "log.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
 
 namespace kv {
 namespace {
@@ -34,6 +42,19 @@ struct Reader {
     return s;
   }
 };
+
+[[noreturn]] void fail(const std::string& what) {
+  throw std::runtime_error(what + ": " + std::strerror(errno));
+}
+
+// write() only reaches the OS cache. This is what makes the data survive a power cut.
+void syncFd(int fd, const std::string& path) {
+#ifdef F_FULLFSYNC
+  // On macOS fsync() alone leaves data in the drive's cache.
+  if (fcntl(fd, F_FULLFSYNC) == 0) return;
+#endif
+  if (fsync(fd) != 0) fail("fsync " + path);
+}
 
 }  // namespace
 
@@ -102,6 +123,40 @@ Decode decodeFrame(std::string_view buf, size_t& pos, Entry& out) {
   out = std::move(e);
   pos += 8 + len;
   return Decode::Ok;
+}
+
+Wal::Wal(const std::string& path) : path_(path) {
+  fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd_ < 0) fail("open " + path);
+  try {
+    // A synced file is no use if its name never made it to disk.
+    std::string dir = std::filesystem::path(path).parent_path().string();
+    if (dir.empty()) dir = ".";
+    int d = open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+    if (d >= 0) {
+      fsync(d);
+      close(d);
+    }
+    if (lseek(fd_, 0, SEEK_END) < 0) fail("seek " + path);
+  } catch (...) {
+    close(fd_);
+    throw;
+  }
+}
+
+Wal::~Wal() { close(fd_); }
+
+void Wal::append(std::string_view frames) {
+  // write() may take only part of it, so keep going until it's all out.
+  while (!frames.empty()) {
+    ssize_t n = write(fd_, frames.data(), frames.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fail("write " + path_);
+    }
+    frames.remove_prefix(size_t(n));
+  }
+  syncFd(fd_, path_);
 }
 
 }  // namespace kv
