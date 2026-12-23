@@ -144,6 +144,18 @@ TEST("wal: a second process cannot open the same log") {
   CHECK(throws([&] { Wal again(dir / "w"); }));
 }
 
+TEST("wal: waits for a previous owner that is shutting down") {
+  TempDir dir;
+  auto old = std::make_unique<Wal>(dir / "w");
+  std::thread t([&] {
+    std::this_thread::sleep_for(milliseconds(200));
+    old.reset();
+  });
+  bool failed = throws([&] { Wal next(dir / "w", 5000); });
+  t.join();
+  CHECK(!failed);
+}
+
 int main(int argc, char** argv) {
   int failed = 0, ran = 0;
   for (auto& [name, fn] : tests()) {

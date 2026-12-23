@@ -126,12 +126,14 @@ Decode decodeFrame(std::string_view buf, size_t& pos, Entry& out) {
   return Decode::Ok;
 }
 
-Wal::Wal(const std::string& path) : path_(path) {
+Wal::Wal(const std::string& path, int lockWaitMs) : path_(path) {
   fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (fd_ < 0) fail("open " + path);
   try {
-    if (flock(fd_, LOCK_EX | LOCK_NB) != 0)
-      throw std::runtime_error(path + " is in use by another process");
+    for (; flock(fd_, LOCK_EX | LOCK_NB) != 0; lockWaitMs -= 50) {
+      if (lockWaitMs <= 0) throw std::runtime_error(path + " is in use by another process");
+      usleep(50000);
+    }
     // A synced file is no use if its name never made it to disk.
     std::string dir = std::filesystem::path(path).parent_path().string();
     if (dir.empty()) dir = ".";

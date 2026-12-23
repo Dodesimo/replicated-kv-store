@@ -43,7 +43,8 @@ class Wal {
  public:
   // Opens or creates the file and recovers its entries. An incomplete final
   // record (crash during append) is cut off; damage anywhere else throws.
-  explicit Wal(const std::string& path);
+  // If another process holds the file, waits up to lockWaitMs, then throws.
+  explicit Wal(const std::string& path, int lockWaitMs = 0);
   ~Wal();
   Wal(const Wal&) = delete;
   Wal& operator=(const Wal&) = delete;
