@@ -41,13 +41,15 @@ Decode decodeFrame(std::string_view buf, size_t& pos, Entry& out);
 // Append-only file. append() returns only once the bytes are on stable storage.
 class Wal {
  public:
-  // Opens or creates the file and recovers its entries. Throws if it is damaged.
+  // Opens or creates the file and recovers its entries. An incomplete final
+  // record (crash during append) is cut off; damage anywhere else throws.
   explicit Wal(const std::string& path);
   ~Wal();
   Wal(const Wal&) = delete;
   Wal& operator=(const Wal&) = delete;
 
   std::vector<Entry> takeRecovered() { return std::move(recovered_); }
+  size_t truncatedBytes() const { return truncated_; }
   void append(std::string_view frames);
 
  private:
@@ -55,6 +57,7 @@ class Wal {
   std::string path_;
   int fd_ = -1;
   std::vector<Entry> recovered_;
+  size_t truncated_ = 0;
 };
 
 }  // namespace kv

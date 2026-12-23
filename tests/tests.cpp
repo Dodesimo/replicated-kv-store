@@ -107,6 +107,20 @@ TEST("every flipped byte and every truncation of a frame is detected") {
   }
 }
 
+TEST("wal: a record cut at any byte is dropped and the log stays usable") {
+  auto f = frames(3);
+  for (size_t cut = 0; cut < f[1].size(); cut++) {
+    TempDir dir;
+    spit(dir / "w", f[0] + f[1].substr(0, cut));
+    {
+      Wal w(dir / "w");
+      CHECK(w.takeRecovered().size() == 1 && w.truncatedBytes() == cut);
+      if (cut % 16 == 0) w.append(f[1]);
+    }
+    if (cut % 16 == 0) CHECK(Wal(dir / "w").takeRecovered().size() == 2);
+  }
+}
+
 TEST("wal: damage before the end is refused, not cut off") {
   auto f = frames(3);
   std::string data = f[0] + f[1] + f[2];

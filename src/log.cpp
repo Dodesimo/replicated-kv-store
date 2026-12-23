@@ -170,7 +170,19 @@ void Wal::recover() {
       recovered_.push_back(std::move(e));
       continue;
     }
-    throw std::runtime_error(path_ + ": corrupt record at byte " + std::to_string(start));
+    // A bad record is a torn write only if it is the last thing in the file.
+    // Otherwise good data was damaged, and cutting it off would lose commits.
+    if (d == Decode::Corrupt) {
+      Reader r{std::string_view(data).substr(start)};
+      size_t len = r.num(4);
+      if (len > kMaxFrame || start + 8 + len != data.size())
+        throw std::runtime_error(path_ + ": corrupt record at byte " + std::to_string(start));
+    }
+    truncated_ = data.size() - start;
+    if (ftruncate(fd_, off_t(start)) != 0) fail("truncate " + path_);
+    syncFd(fd_, path_);
+    pos = start;
+    break;
   }
   if (lseek(fd_, off_t(pos), SEEK_SET) < 0) fail("seek " + path_);
 }
