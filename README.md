@@ -45,6 +45,85 @@ Two different things happen to an entry, and most of the design follows from kee
 - **Committed:** a majority has appended it. Only now is it applied to the data and
   readable, and only now does the client hear "yes".
 
+## The DDIA concepts, one by one
+
+### Single-leader replication (chapter 5)
+
+Every replica must process every write, or the copies drift apart. With one leader, all
+writes go through one node, which picks their order; followers replay that order. There are
+no write conflicts to resolve, which is the hard part of multi-leader and leaderless designs.
+
+*In the code:* `Node::writerLoop` is the only thread that appends to the leader's log. A
+follower that receives a write answers `421` with the leader's address.
+
+### Synchronous, asynchronous, or in between (chapter 5)
+
+- **Synchronous:** wait for every follower. Nothing is lost, but one dead follower blocks all writes.
+- **Asynchronous:** wait for none. Always fast, but if the leader's disk dies, writes the
+  client was told about are gone.
+- **Semi-synchronous:** wait for some. This project does that, waiting for a **majority**
+  of replicas, counting the leader.
+
+With three replicas a write waits for whichever *one* follower answers first. The other is
+effectively asynchronous. So one follower can be down or slow without stopping writes, and
+every acknowledged write is on at least two disks.
+
+*In the code:* `Node::advanceCommit` sorts how far each replica's log reaches and takes the
+middle value. That is the highest entry a majority has.
+
+This looks like the `w + r > n` quorum of leaderless databases, but it covers only writes.
+Reads ask a single node, so there is no overlap that would make a follower read fresh.
+
+### What goes in the replication log (chapter 5)
+
+| DDIA's option | What is sent | Trouble |
+| --- | --- | --- |
+| Statement-based | the command itself | `NOW()` or `RAND()` give each replica a different result |
+| Write-ahead log shipping | which bytes changed in which disk block | tied to one storage engine and version |
+| **Logical log (this project)** | `put key value`, `delete key` | needs its own format |
+
+An entry says what changed in terms of keys and values, not disk blocks. One shortcut: the
+same bytes are used on disk and on the network (`encodeFrame`), so a format change would
+affect both.
+
+### Followers read the log; the leader doesn't push it (chapters 5 and 11)
+
+Each entry has a **log sequence number**, its index. A follower asks "give me the log from
+index N", like a consumer with an offset in a log-based message broker. That one request
+does three jobs:
+
+1. It fetches new entries.
+2. It **acknowledges** old ones: asking for N means everything before N is on my disk.
+3. It carries back the commit index, so the follower knows what it may apply.
+
+If there is nothing new, the leader holds the request open until there is (a long poll), so
+followers don't have to keep asking.
+
+*In the code:* `Node::followOnce` on the follower, `Node::handleReplicate` on the leader.
+
+### Follower outage: catch-up recovery (chapter 5)
+
+A follower that was down looks at the last entry in its own log and asks from the next one.
+There is no special recovery path; it is the same request as always.
+
+A brand new follower works the same way, starting from entry 1. DDIA describes starting from
+a **snapshot** plus the log after it. That matters once old log entries get deleted, which
+this project never does.
+
+### Leader outage: failover (chapters 5, 8 and 9) — not implemented
+
+If the leader dies, writes stop until it restarts. This is deliberate. Promoting a follower
+looks simple, but a lot can go wrong:
+
+- **Is it dead, or slow?** A timeout can't tell a crashed node from a paused one or a bad network.
+- **Split brain:** the old leader comes back still thinking it is in charge, and two nodes accept writes.
+- **Lost writes:** a new leader without the newest entries would drop writes that clients were told succeeded.
+
+Doing it safely takes consensus: elections decided by a majority, and an **epoch number** on
+every leader so that messages from an old one are rejected. That is what Raft adds. Here the
+leader is fixed by configuration. DDIA calls this a "dictatorial" kind of consensus: safe,
+but a human has to step in.
+
 ## Try it in the web page
 
 | Do this | You see |
