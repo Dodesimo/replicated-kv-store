@@ -291,6 +291,22 @@ TEST("cluster: commits with one follower down, which catches up later") {
   CHECK(c.followers["f2"]->snapshot().size() == 20);
 }
 
+TEST("cluster: without a quorum a write stays pending and invisible, then commits") {
+  Cluster c;
+  c.leader->submit({put("a", "old")});
+  CHECK(c.converged());
+  c.restartLeader(300);
+  CHECK(eventually([&] { return c.leader->get("a") == "old"; }));
+  for (auto& [id, f] : c.followers) f->setPartitioned(true);
+  auto r = c.leader->submit({put("a", "new")});
+  CHECK(r.outcome == Outcome::Pending && r.index == 2);
+  CHECK(c.leader->get("a") == "old");
+  c.followers["f1"]->setPartitioned(false);
+  CHECK(eventually([&] { return c.leader->get("a") == "new"; }));
+  c.followers["f2"]->setPartitioned(false);
+  CHECK(c.converged());
+}
+
 TEST("cluster: five replicas need three on disk") {
   Cluster c(4, false);
   c.restartLeader(300);

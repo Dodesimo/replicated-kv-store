@@ -60,6 +60,10 @@ class Node {
   // time: it stays in the log and commits once enough followers return.
   TxnResult submit(std::vector<Op> ops);
 
+  // Fault injection, follower only.
+  void setPartitioned(bool on);
+  void setDelay(int ms);
+
  private:
   struct Record {
     Entry entry;
@@ -108,6 +112,8 @@ class Node {
   std::string error_;
   std::deque<std::shared_ptr<Pending>> queue_;
   std::map<std::string, Follower> followers_;
+  bool partitioned_ = false;
+  int delayMs_ = 0;
   std::unique_ptr<HttpClient> client_;
   std::thread worker_;
 };

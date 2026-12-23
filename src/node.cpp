@@ -266,7 +266,8 @@ Response Node::handleReplicate(const Request& req) {
 void Node::followLoop() {
   while (true) {
     {
-      std::lock_guard lk(mu_);
+      std::unique_lock lk(mu_);
+      cv_.wait(lk, [&] { return stopping_ || !partitioned_; });
       if (stopping_) return;
     }
     int pause = 0;
@@ -275,7 +276,7 @@ void Node::followLoop() {
     } catch (const std::exception& e) {
       client_->close();
       std::lock_guard lk(mu_);
-      error_ = e.what();
+      if (!partitioned_) error_ = e.what();
       pause = 1000;
     }
     if (pause) {
@@ -292,7 +293,7 @@ void Node::followOnce(HttpClient& client) {
   std::string self;
   {
     std::lock_guard lk(mu_);
-    if (stopping_) return;
+    if (stopping_ || partitioned_) return;
     from = log_.size() + 1;
     known = commit_;
     crc = log_.empty() ? 0 : log_.back().entry.crc;
@@ -305,6 +306,14 @@ void Node::followOnce(HttpClient& client) {
     Json j = Json::parse(res.body);
     const Json* why = j.find("error");
     throw std::runtime_error(why ? why->str : "leader answered " + to_string(res.status));
+  }
+  {
+    std::unique_lock lk(mu_);
+    if (delayMs_) cv_.wait_for(lk, milliseconds(delayMs_), [&] { return stopping_ || partitioned_; });
+    if (stopping_ || partitioned_) {  // the answer is lost
+      client.close();
+      return;
+    }
   }
 
   uint64_t leaderCommit = parseNumber(header(res.headers, "x-commit"));
@@ -335,6 +344,19 @@ void Node::followOnce(HttpClient& client) {
   for (Record& r : records) log_.push_back(std::move(r));
   // The leader may have committed further than what fit in this batch.
   applyUpTo(std::min(leaderCommit, last));
+}
+
+void Node::setPartitioned(bool on) {
+  std::lock_guard lk(mu_);
+  if (partitioned_ == on) return;
+  partitioned_ = on;
+  if (on && client_) client_->abort();
+  cv_.notify_all();
+}
+
+void Node::setDelay(int ms) {
+  std::lock_guard lk(mu_);
+  delayMs_ = ms;
 }
 
 // ---- HTTP API -----------------------------------------------------------
@@ -377,6 +399,12 @@ Response Node::route(const Request& req) {
     if (m == "GET") return handleRead(key);
     if (m == "PUT") return handleTxn({{OpType::Put, key, req.body}});
     if (m == "DELETE") return handleTxn({{OpType::Delete, key, ""}});
+  }
+  if (m == "POST" && (path == "/admin/partition" || path == "/admin/delay")) {
+    if (cfg_.isLeader()) return failure(400, "faults can only be injected on followers");
+    if (path == "/admin/partition") setPartitioned(req.number("on", 1) != 0);
+    else setDelay(int(std::min<uint64_t>(req.number("ms", 0), 10000)));
+    return statusJson();
   }
   return failure(404, "no such endpoint");
 }
@@ -426,7 +454,8 @@ Response Node::statusJson() const {
     }
     out += "]";
   } else {
-    out += ",\"leader\":" + quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort));
+    out += ",\"leader\":" + quote(cfg_.leaderHost + ":" + to_string(cfg_.leaderPort)) +
+           ",\"partitioned\":" + (partitioned_ ? "true" : "false") + ",\"delay_ms\":" + to_string(delayMs_);
   }
   return {200, out + "}", "application/json", {}};
 }
