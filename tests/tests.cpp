@@ -62,6 +62,14 @@ static Op del(std::string k) { return {OpType::Delete, std::move(k), ""}; }
 static Op check(std::string k, std::string v) { return {OpType::Check, std::move(k), std::move(v)}; }
 static Op checkAbsent(std::string k) { return {OpType::Check, std::move(k), "", true}; }
 
+static std::string slurp(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  std::stringstream s;
+  s << f.rdbuf();
+  return s.str();
+}
+static void spit(const std::string& p, const std::string& d) { std::ofstream(p, std::ios::binary) << d; }
+
 // Three chained frames, as they would be in a file.
 static std::vector<std::string> frames(int n) {
   std::vector<std::string> out;
@@ -97,6 +105,23 @@ TEST("every flipped byte and every truncation of a frame is detected") {
     CHECK(decodeFrame(bad, pos, d) != Decode::Ok && pos == 0);
     CHECK(decodeFrame(std::string_view(f).substr(0, i), pos, d) == Decode::Incomplete);
   }
+}
+
+TEST("wal: damage before the end is refused, not cut off") {
+  auto f = frames(3);
+  std::string data = f[0] + f[1] + f[2];
+  data[f[0].size() + 12] ^= 1;
+  TempDir dir;
+  spit(dir / "w", data);
+  CHECK(throws([&] { Wal w(dir / "w"); }));
+  CHECK(slurp(dir / "w") == data);
+}
+
+TEST("wal: missing record breaks the chain") {
+  auto f = frames(3);
+  TempDir dir;
+  spit(dir / "w", f[0] + f[2]);
+  CHECK(throws([&] { Wal w(dir / "w"); }));
 }
 
 int main(int argc, char** argv) {

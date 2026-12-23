@@ -137,7 +137,7 @@ Wal::Wal(const std::string& path) : path_(path) {
       fsync(d);
       close(d);
     }
-    if (lseek(fd_, 0, SEEK_END) < 0) fail("seek " + path);
+    recover();
   } catch (...) {
     close(fd_);
     throw;
@@ -145,6 +145,35 @@ Wal::Wal(const std::string& path) : path_(path) {
 }
 
 Wal::~Wal() { close(fd_); }
+
+void Wal::recover() {
+  std::string data;
+  char buf[65536];
+  for (ssize_t n; (n = read(fd_, buf, sizeof buf)) != 0;) {
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fail("read " + path_);
+    }
+    data.append(buf, size_t(n));
+  }
+  // Walk the file front to back, checking that each record links to the last one.
+  size_t pos = 0;
+  uint32_t prev = 0;
+  while (pos < data.size()) {
+    size_t start = pos;
+    Entry e;
+    Decode d = decodeFrame(data, pos, e);
+    if (d == Decode::Ok) {
+      if (e.index != recovered_.size() + 1 || e.prevCrc != prev)
+        throw std::runtime_error(path_ + ": broken chain at byte " + std::to_string(start));
+      prev = e.crc;
+      recovered_.push_back(std::move(e));
+      continue;
+    }
+    throw std::runtime_error(path_ + ": corrupt record at byte " + std::to_string(start));
+  }
+  if (lseek(fd_, off_t(pos), SEEK_SET) < 0) fail("seek " + path_);
+}
 
 void Wal::append(std::string_view frames) {
   // write() may take only part of it, so keep going until it's all out.
