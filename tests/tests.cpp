@@ -10,6 +10,7 @@
 #include <sstream>
 #include <thread>
 
+#include "http.h"
 #include "json.h"
 #include "log.h"
 #include "store.h"
@@ -181,6 +182,14 @@ TEST("json: parses and quotes") {
   for (const char* bad : {"", "{", "[1,]", "{\"a\"}", "\"\\ud800\"", "1 2", "\"\xff\"", "nul", "\"\n\""})
     CHECK(throws([&] { Json::parse(bad); }));
   CHECK(throws([&] { Json::parse(std::string(100000, '[')); }));
+}
+
+TEST("url encoding round-trips every byte") {
+  std::string all;
+  for (int i = 0; i < 256; i++) all += char(i);
+  CHECK(urlDecode(urlEncode(all)) == all);
+  CHECK(throws([] { urlDecode("%4"); }));
+  CHECK(throws([] { urlDecode("%zz"); }));
 }
 
 int main(int argc, char** argv) {
