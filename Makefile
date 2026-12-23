@@ -27,6 +27,7 @@ $(B):
 
 test: $(B)/tests $(B)/kvnode
 	$(B)/tests
+	tests/crash_test.sh $(B)/kvnode
 sanitize:
 	$(MAKE) SAN=thread build/thread/tests && build/thread/tests
 	$(MAKE) SAN=address,undefined build/address-undefined/tests && build/address-undefined/tests
