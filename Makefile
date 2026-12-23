@@ -1,0 +1,29 @@
+CXX ?= c++
+CXXFLAGS ?= -O2 -g
+# SAN=thread or SAN=address,undefined builds an instrumented copy in its own folder.
+SAN ?=
+comma := ,
+B := build$(if $(SAN),/$(subst $(comma),-,$(SAN)))
+FLAGS := -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -pthread -MMD -MP -I$(B) $(if $(SAN),-fsanitize=$(SAN) -fno-sanitize-recover=all)
+LIB :=
+
+.PHONY: all test sanitize clean
+all: $(B)/tests
+
+$(B)/tests: $(LIB) $(B)/tests.o
+	$(CXX) $(FLAGS) $(CXXFLAGS) $^ -o $@
+$(B)/%.o: src/%.cpp | $(B)
+	$(CXX) $(FLAGS) $(CXXFLAGS) -c $< -o $@
+$(B)/tests.o: tests/tests.cpp | $(B)
+	$(CXX) $(FLAGS) $(CXXFLAGS) -Isrc -c $< -o $@
+$(B):
+	mkdir -p $@
+
+test: $(B)/tests
+	$(B)/tests
+sanitize:
+	$(MAKE) SAN=thread build/thread/tests && build/thread/tests
+	$(MAKE) SAN=address,undefined build/address-undefined/tests && build/address-undefined/tests
+clean:
+	rm -rf build
+-include $(wildcard $(B)/*.d)
