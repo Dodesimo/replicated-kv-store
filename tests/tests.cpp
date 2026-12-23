@@ -159,10 +159,15 @@ TEST("wal: waits for a previous owner that is shutting down") {
 
 // ---- state machine, JSON, HTTP helpers ----------------------------------
 
-TEST("store: puts and deletes") {
+TEST("store: a transaction applies fully or not at all") {
   Store s;
-  s.apply({1, 0, 0, {put("a", "1"), put("b", "1")}});
-  s.apply({2, 0, 0, {put("a", "2"), del("b")}});
+  CHECK(s.apply({1, 0, 0, {put("a", "1"), put("b", "1")}}));
+  CHECK(!s.apply({2, 0, 0, {put("a", "2"), del("b"), check("a", "9")}}));
+  CHECK(s.get("a") == "1" && s.get("b") == "1");
+  CHECK(!s.apply({3, 0, 0, {checkAbsent("a"), put("c", "1")}}));
+  CHECK(!s.get("c"));
+  // Checks see the state before the transaction.
+  CHECK(s.apply({4, 0, 0, {put("a", "2"), check("a", "1"), del("b"), checkAbsent("z")}}));
   CHECK(s.get("a") == "2" && !s.get("b"));
 }
 
