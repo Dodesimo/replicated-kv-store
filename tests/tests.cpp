@@ -13,6 +13,7 @@
 #include "http.h"
 #include "json.h"
 #include "log.h"
+#include "node.h"
 #include "store.h"
 #include "trace.h"
 
@@ -198,6 +199,19 @@ TEST("trace: a stamp never falls behind one seen from another node") {
   uint64_t ahead = t.add({"note"}) + 60'000'000;  // the other clock runs a minute fast
   CHECK(t.add({"recv"}, ahead) == ahead + 1);
   CHECK(t.add({"note"}) == ahead + 2);
+}
+
+TEST("leader: a single node commits, and recovers after a restart") {
+  TempDir dir;
+  Config c;
+  c.id = "leader";
+  c.dataDir = dir / "leader";
+  for (uint64_t run = 1; run <= 2; run++) {
+    Node n(c);
+    n.start();
+    CHECK(n.submit({put("k" + std::to_string(run), "v")}).index == run);
+    CHECK(n.snapshot().size() == run);
+  }
 }
 
 int main(int argc, char** argv) {
