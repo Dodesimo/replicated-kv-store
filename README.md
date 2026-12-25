@@ -3,7 +3,8 @@
 A distributed key-value store in C++20: one leader, any number of followers, a durable
 replication log, atomic transactions, and a web page that draws how each write travels
 between the replicas. It needs only a C++ compiler and `make`;
-the one library it uses, [nlohmann/json](https://github.com/nlohmann/json), is included.
+the two libraries it uses, [nlohmann/json](https://github.com/nlohmann/json) and
+[cpp-httplib](https://github.com/yhirose/cpp-httplib), are included.
 
 It exists to show the ideas in *Designing Data-Intensive Applications* (DDIA) working in
 real code. Most of this README walks through those ideas and exactly how the code implements each one.
@@ -40,7 +41,7 @@ flowchart TD
 ```
 
 Functions are in [`src/node.cpp`](src/node.cpp) unless another file is named. Every request,
-from a client or a follower, arrives through `HttpServer::serve` ([`src/http.cpp`](src/http.cpp)),
+from a client or a follower, arrives through the cpp-httplib server set up in `Node::start`,
 then `Node::handle` (origin check) and `Node::route` (picks the handler).
 
 ### Write, on the leader
@@ -60,7 +61,7 @@ then `Node::handle` (origin check) and `Node::route` (picks the handler).
 
 | Step | Code path |
 | --- | --- |
-| 1. Ask for the log from the next index | `followLoop` → `followOnce` → `HttpClient::request` (`src/http.cpp`) |
+| 1. Ask for the log from the next index | `followLoop` → `followOnce` → `httplib::Client::Get` |
 | 2. The leader answers now, or holds the request until there is news | `handleReplicate` on the leader |
 | 3. Check each entry's checksum, index and link | `followOnce` → `decodeFrame` (`src/log.cpp`) |
 | 4. Write and sync to disk, then add to `log_` | `followOnce` → `Wal::append` |
@@ -492,9 +493,8 @@ Requests are limited to 4 MB; keys and values are UTF-8.
 | `src/store.h` | The state machine: applies one transaction |
 | `src/node.*` | Leader, follower, commit rule, HTTP API |
 | `src/trace.h` | Event recording and the hybrid logical clock |
-| `src/http.*` | Minimal HTTP server and client |
 | `src/json.h` | Small helpers around nlohmann/json |
-| `third_party/` | nlohmann/json 3.12.0, MIT license |
+| `third_party/` | nlohmann/json 3.12.0 and cpp-httplib 0.72.0 (HTTP server and client), both MIT license |
 | `ui/index.html` | The web page, compiled into the binary |
 | `tests/` | Unit and cluster tests, and the crash test |
 

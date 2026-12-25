@@ -1,6 +1,8 @@
 // Unit and in-process cluster tests. No framework: TEST registers, CHECK throws.
 #include <unistd.h>
 
+#include <httplib/httplib.h>
+
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -10,7 +12,6 @@
 #include <sstream>
 #include <thread>
 
-#include "http.h"
 #include "json.h"
 #include "log.h"
 #include "node.h"
@@ -200,12 +201,10 @@ TEST("json: text that is not UTF-8 is detected, and never throws on output") {
   CHECK(toText(Json("a\xff")) == "\"a\xef\xbf\xbd\"");
 }
 
-TEST("url encoding round-trips every byte") {
-  std::string all;
-  for (int i = 0; i < 256; i++) all += char(i);
-  CHECK(urlDecode(urlEncode(all)) == all);
-  CHECK(throws([] { urlDecode("%4"); }));
-  CHECK(throws([] { urlDecode("%zz"); }));
+TEST("numbers: only plain decimal digits are accepted") {
+  CHECK(parseNumber("0") == 0 && parseNumber("18446744073709551615") == UINT64_MAX);
+  for (const char* bad : {"", "-1", "+1", " 1", "1 ", "1x", "0x10", "18446744073709551616"})
+    CHECK(throws([&] { parseNumber(bad); }));
 }
 
 TEST("trace: a stamp never falls behind one seen from another node") {
@@ -229,6 +228,25 @@ TEST("leader: a single node commits, and recovers after a restart") {
 }
 
 // ---- cluster ------------------------------------------------------------
+
+// Sends one request with the target exactly as written (already percent-encoded).
+struct Http {
+  httplib::Client cli;
+  Http(const std::string& host, int port) : cli(host, port) {
+    cli.set_path_encode(false);
+    cli.set_keep_alive(true);
+  }
+  httplib::Response request(const std::string& method, const std::string& target, const std::string& body = "",
+                            const httplib::Headers& headers = {}) {
+    httplib::Result r = method == "GET"      ? cli.Get(target, headers)
+                        : method == "POST"   ? cli.Post(target, headers, body, "application/json")
+                        : method == "PUT"    ? cli.Put(target, headers, body, "text/plain")
+                        : method == "DELETE" ? cli.Delete(target, headers)
+                                             : throw std::logic_error("method " + method);
+    if (!r) throw std::runtime_error(method + " " + target + ": " + httplib::to_string(r.error()));
+    return *r;
+  }
+};
 
 struct Cluster {
   TempDir dir;
@@ -336,7 +354,7 @@ TEST("cluster: everything survives a restart of all nodes") {
   for (auto& [id, f] : c.followers) f.reset();
   c.restartLeader(8000);
   // No follower has confirmed the log yet, so the leader must not guess.
-  HttpClient http("127.0.0.1", c.port);
+  Http http("127.0.0.1", c.port);
   CHECK(http.request("GET", "/kv/k3").status == 503);
   CHECK(http.request("GET", "/kv").status == 503);
   c.startFollower("f1");
@@ -398,7 +416,7 @@ TEST("cluster: readers on every replica never see half a transaction") {
 
 TEST("trace: every receive is stamped after its send, and replication is recorded") {
   Cluster c;
-  HttpClient http("127.0.0.1", c.port);
+  Http http("127.0.0.1", c.port);
   CHECK(http.request("PUT", "/kv/a", "1").status == 200);
   CHECK(c.converged());
   std::map<std::string, uint64_t> sent;
@@ -425,7 +443,7 @@ TEST("trace: every receive is stamped after its send, and replication is recorde
 
 TEST("http api: transactions, errors and routing") {
   Cluster c(1);
-  HttpClient l("127.0.0.1", c.port), f("127.0.0.1", c.followers["f1"]->port());
+  Http l("127.0.0.1", c.port), f("127.0.0.1", c.followers["f1"]->port());
   auto r = l.request("POST", "/txn", R"({"ops":[{"op":"put","key":"a b/c","value":"é"},{"op":"check","key":"q","value":null}]})");
   CHECK(r.status == 200 && Json::parse(r.body)["index"] == 1);
   r = l.request("GET", "/kv/a%20b%2Fc");
@@ -450,7 +468,7 @@ TEST("http api: transactions, errors and routing") {
 
 TEST("http api: other web sites cannot write") {
   Cluster c(1);
-  HttpClient l("127.0.0.1", c.port);
+  Http l("127.0.0.1", c.port);
   CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "https://evil.example"}}).status == 403);
   CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "http://127.0.0.1.evil.example:80"}}).status == 403);
   CHECK(l.request("PUT", "/kv/a", "1", {{"Origin", "null"}}).status == 403);

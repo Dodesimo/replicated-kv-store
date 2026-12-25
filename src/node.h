@@ -15,12 +15,25 @@
 #include <thread>
 #include <vector>
 
-#include "http.h"
 #include "log.h"
 #include "store.h"
 #include "trace.h"
 
+// cpp-httplib is only included by node.cpp, which keeps the build fast.
+namespace httplib {
+struct Request;
+struct Response;
+class Server;
+class Client;
+}  // namespace httplib
+
 namespace kv {
+
+using Request = httplib::Request;
+using Response = httplib::Response;
+
+// Whole decimal number with nothing around it; throws std::invalid_argument.
+uint64_t parseNumber(const std::string& s);
 
 struct Config {
   std::string id;
@@ -46,7 +59,7 @@ struct TxnResult {
 class Node {
  public:
   explicit Node(Config cfg);  // recovers the log; throws if it is damaged
-  ~Node() { stop(); }
+  ~Node();
   void start();
   void stop();
 
@@ -94,7 +107,7 @@ class Node {
   Response logJson(uint64_t from, uint64_t limit) const;
   void writerLoop();
   void followLoop();
-  void followOnce(HttpClient& client);
+  void followOnce();
   void advanceCommit();              // needs mu_
   void applyUpTo(uint64_t index);    // needs mu_
   bool ready() const { return commit_ >= bootLast_; }
@@ -102,7 +115,8 @@ class Node {
   const Config cfg_;
   Trace trace_;
   std::unique_ptr<Wal> wal_;  // used only by the writer / follower thread
-  HttpServer server_;
+  std::unique_ptr<httplib::Server> server_;
+  std::thread listener_;
   int port_ = 0;
   std::string self_;
 
@@ -118,8 +132,9 @@ class Node {
   std::map<std::string, Follower> followers_;
   bool partitioned_ = false;
   int delayMs_ = 0;
-  std::unique_ptr<HttpClient> client_;
+  std::unique_ptr<httplib::Client> client_;  // follower only
   std::thread worker_;
+  std::atomic<bool> workerDone_{false};
 };
 
 }  // namespace kv
