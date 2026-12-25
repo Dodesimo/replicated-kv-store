@@ -22,22 +22,22 @@ Data lives in `data/`; delete it to start empty. `PORT` and `DATA` override the 
 
 ```mermaid
 flowchart TD
-  C["client"] -->|"POST /txn, PUT or DELETE /kv/KEY"| H["Node::route, Node::handleTxn"]
+  C["client"] -->|"POST /txn<br/>PUT or DELETE /kv/KEY"| H["Node::route<br/>Node::handleTxn"]
   subgraph leader
-    H --> S["Node::submit: queue, then wait"]
-    S --> W["Node::writerLoop: number and encode"]
-    W --> D["Wal::append: write and fsync"]
-    D --> R["Node::handleReplicate: send entries, record acks"]
-    R --> A["Node::advanceCommit: majority has it?"]
-    A --> P["Node::applyUpTo, Store::apply"]
+    H --> S["Node::submit<br/>queue, then wait"]
+    S --> W["Node::writerLoop<br/>number and encode"]
+    W --> D["Wal::append<br/>write and fsync"]
+    D --> R["Node::handleReplicate<br/>send entries, record acks"]
+    R --> A["Node::advanceCommit<br/>majority has it?"]
+    A --> P["Node::applyUpTo<br/>Store::apply"]
   end
   subgraph follower
-    F["Node::followOnce: ask from N"] --> FD["Wal::append: write and fsync"]
-    FD --> FP["Node::applyUpTo, Store::apply"]
+    F["Node::followOnce<br/>ask from N"] --> FD["Wal::append<br/>write and fsync"]
+    FD --> FP["Node::applyUpTo<br/>Store::apply"]
   end
-  R -->|"entries and commit index"| F
-  FD -->|"next request acknowledges"| R
-  P -->|"committed or aborted"| C
+  R -->|"entries and<br/>commit index"| F
+  FD -->|"next request<br/>acknowledges"| R
+  P -->|"committed<br/>or aborted"| C
 ```
 
 Functions are in [`src/node.cpp`](src/node.cpp) unless another file is named. Every request,
